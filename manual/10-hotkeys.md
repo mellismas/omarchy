@@ -44,6 +44,7 @@ See [windows & workspaces](08-navigation.md) for a walk through these.
 | `Super + Alt + Space` | Apps grid |
 | `Super + Escape` | System menu (suspend, restart, etc) |
 | `Super + Ctrl + L` | Lock computer |
+| `Super + Ctrl + Shift + L` | Cycle the face walk-away lock mode (with [face authentication](38-hardware-authentication.md)) |
 | `Super + K` | Show all hotkeys |
 | `Super + Alt + K` | Show tmux hotkeys |
 | `Super + Ctrl + K` | Show herdr hotkeys |
