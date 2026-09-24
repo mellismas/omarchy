@@ -38,6 +38,7 @@ If a default doesn't suit you (say you want `Super + Shift + S` for screenshots 
 | `Super + Alt + Space` | App grid |
 | `Super + Escape` | System menu (suspend, restart, etc)  |
 | `Super + Ctrl + L` | Lock computer |
+| `Super + Ctrl + Shift + L` | Cycle the face walk-away lock mode (with [face authentication](37-hardware-authentication.md)) |
 | `Super + W` or `Super + Q` | Close window             |
 | `Ctrl + Alt + Del` | Close all windows |
 | `Super + K` | Show all hotkeys |
