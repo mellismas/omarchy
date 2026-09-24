@@ -1,12 +1,12 @@
 # Hardware Authentication
 
-You don't have to type your password every time. Omarchy can authenticate you with your laptop's fingerprint sensor or a FIDO2 security key. Both are set up from the Omarchy menu (`Super + Space`).
+You don't have to type your password every time. Omarchy can authenticate you with your laptop's fingerprint sensor, a FIDO2 security key, or your face through an infrared camera. All three are set up from the Omarchy menu (`Super + Space`).
 
-| | Fingerprint | FIDO2 key |
-| --- | --- | --- |
-| Unlock from the lock screen | Yes | No |
-| `sudo` in the terminal | Yes | Yes |
-| System authorization prompts | Yes | Yes |
+| | Fingerprint | FIDO2 key | Face |
+| --- | --- | --- | --- |
+| Unlock from the lock screen | Yes | No | Yes |
+| `sudo` in the terminal | Yes | Yes | No |
+| System authorization prompts | Yes | Yes | No |
 
 ### Fingerprint authentication
 
@@ -27,3 +27,13 @@ Remove fingerprint authentication with _Remove > Security > Fingerprint_.
 If you're using a FIDO2 device, set it up with _Setup > Security > Fido2_. It covers `sudo` and system authorization prompts, but not unlocking your computer.
 
 Remove it with _Remove > Security > Fido2_.
+
+### Face authentication
+
+If your laptop has an infrared camera whose illuminator the kernel can drive, you can unlock the lock screen by looking at it. Today that means an Intel IPU3 laptop with an ov7251 IR sensor on a kernel carrying the ov7251 strobe patch, which the stock Omarchy kernel doesn't have yet; USB (UVC) IR modules aren't supported. Run _Setup > Security > Face > Enroll_: the entry appears only when a supported camera is detected. Setup installs the `omarchy-faceauth` and `omarchy-faceauth-models` packages first, then asks `faceauth doctor` whether it can open the camera and drive the illuminator. If not, it stops there, before it starts the face service, enrolls you or changes any PAM configuration. Otherwise it enrolls your face in five short looks prompted in the terminal, verifies it, and from then on the lock screen (`Super + Ctrl + L`) opens when you look at the camera.
+
+A color webcam won't do: it can't see in the dark and a photo fools it. The IR camera refuses a paper print by how differently paper and skin reflect its own light, and in testing a phone or screen held up to it has read as glare, not a face. It can't tell a look-alike or a 3D mask from you, so keep a strong password behind it; every failure falls back to the password. The [FaceAuth README](https://github.com/mellismas/omarchy-faceauth) lists what it resists and what it doesn't.
+
+Your enrollment is a set of numbers derived from your face, never images, kept root-only and sealed to the TPM when the machine has one. _Setup > Security > Face_ also holds _Add Look_ and _Status_ (`faceauth doctor`).
+
+Remove face authentication with _Remove > Security > Face_.
