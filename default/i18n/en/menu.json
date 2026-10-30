@@ -798,6 +798,10 @@
   "setup.security.face.status": {
     "label": "Status"
   },
+  "setup.security.face.report": {
+    "label": "Report a Bug",
+    "description": "Collects FaceAuth's state on this machine and opens Claude or Codex to find what went wrong and help file an issue."
+  },
   "setup.security.fido2": {
     "label": "Fido2"
   },
