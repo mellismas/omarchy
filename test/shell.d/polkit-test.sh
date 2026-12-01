@@ -379,17 +379,23 @@ assert(failed[1].indexOf('return') !== -1 && failed[1].indexOf('return') < faile
 // showed the card, so when it ends on its own (granted after a nod) the card
 // stays hidden and no password card flashes; and a new flow drops a failure
 // flash left from the request before it.
-{
+for (const queued of [[], [{ device: '/dev/sdb1', label: 'Backup' }]]) {
+  const drive = queued.length ? 'with a drive queued' : 'with nothing queued'
   const s = makeScope()
   s.faceConfigured = true
   s.submitted = false
   s.responseRequired = false
+  s.driveQueue = queued.slice()
   s.beginFlow()
-  assert(!s.isDialogVisible(), 'a face request keeps the password card hidden while the face window answers')
+  assert(!s.isDialogVisible(), 'a face request keeps the password card hidden while the face window answers, ' + drive)
+  // Granted after a nod: success arrives while polkit still holds the request.
+  s.onAuthenticationSucceeded()
+  if (queued.length) assert(s.isDialogVisible() && s.driveDevice === '/dev/sdb1' && s.currentLabel === 'Unlock Backup', 'the queued drive takes the card at once, ' + drive, JSON.stringify({ drive: s.driveDevice, label: s.currentLabel }))
+  else assert(!s.isDialogVisible() && !s.responseRequired, 'a face request granted while still active never shows the card or a password field, ' + drive)
   s.polkitAgent.isActive = false
   s.onAgentActiveChanged(false)
-  assert(!s.isDialogVisible(), 'a face request that ends on its own leaves the card hidden')
-  assertEqual(s.responseRequired, false, 'a face request that ends on its own leaves no password field behind')
+  if (queued.length) assertEqual(s.driveDevice, '/dev/sdb1', 'the request ending after it leaves the drive asking')
+  else assert(!s.isDialogVisible(), 'a face request that ends on its own leaves the card hidden')
 }
 {
   const s = makeScope()
