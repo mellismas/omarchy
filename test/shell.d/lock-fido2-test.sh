@@ -104,6 +104,49 @@ scope.displaysBlank = false
 scope.startFido2()
 assert(calls.start === 2 && scope.fido2Authenticating, 'a wake asks the key again')
 
+// Rebase on 4.6 (round 1): a resume lights a panel blanked before the sleep
+// with no input, and a panel plugged in lights itself. Both are wakes, so
+// the lane's dark state follows them and the key is asked at once. A panel
+// unplugged lights nothing, so the ones left stay dark and the key unasked.
+{
+  const woke = { wake: 0 }
+  const root = {
+    lockRequested: true, fingerprintPaused: true, fingerprintSleptWhilePaused: false, displaysBlank: true,
+    knownScreenCount: 2, screens: 2,
+    realScreenCount() { return root.screens },
+    resumeFingerprint() {}, armBlankTimer() {}, requestSessionLock() {}, checkStrandedLock() {},
+  }
+  // The resume wakes through the real runWake, which clears the dark state.
+  Object.assign(root, {
+    root,
+    wakeProcess: { get running() { return false }, set running(v) { if (v) woke.wake += 1 } },
+    idleBlankTimer: { resumeMs: 15000 },
+    fingerprintResumeTimer: { running: false },
+    FingerprintModel: { spannedSleep: () => true },
+    nudgeFingerprint() {}, startFace() {},
+  })
+  root.runWake = compileIn(root, blockOf(serviceQml, 'function runWake(delayMs) {').replace(/^function runWake\(delayMs\) \{/, 'function(delayMs) {'))
+  const resumeTimer = blockOf(serviceQml, 'Timer {\n    id: fingerprintResumeTimer')
+  const resumeTick = blockOf(resumeTimer, 'onTriggered: {').replace(/^onTriggered: \{/, 'function() {')
+  compileIn({
+    root, interval: 1000, lastTickMs: 0, ticksLeft: 20, stop() {},
+    Date: { now: () => 60000 },
+    FingerprintModel: { spannedSleep: () => true },
+    wakeProcess: { get running() { return false }, set running(v) { if (v) woke.wake += 1 } },
+    idleBlankTimer: { resumeMs: 15000 },
+  }, resumeTick)()
+  assert(woke.wake === 1 && root.displaysBlank === false, 'a resume that lights a panel blanked before the sleep lights the key lane with it', JSON.stringify({ wake: woke.wake, dark: root.displaysBlank }))
+  const screensChanged = blockOf(serviceQml, 'function onScreensChanged() {').replace(/^function onScreensChanged\(\) \{/, 'function() {')
+  const screens = compileIn({ root, strandedLockRetryTimer: { rearm() {} } }, screensChanged)
+  root.displaysBlank = true
+  root.screens = 1
+  screens()
+  assert(root.displaysBlank === true, 'a panel unplugged while dark leaves the one left dark and the key unasked')
+  root.screens = 2
+  screens()
+  assert(root.displaysBlank === false, 'a panel plugged in lights, and the key lane with it')
+}
+
 // The PAM context: its own service, a question it cannot answer ends the
 // attempt, and both ends of an attempt go through the one settle.
 const pam = blockOf(serviceQml, 'PamContext {\n    id: fido2Pam')

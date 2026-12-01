@@ -1040,7 +1040,9 @@ Item {
         stop()
         root.fingerprintSleptWhilePaused = true
         // A panel blanked before the sleep stays dark through the resume, and
-        // opening the lid is no input that would light it.
+        // opening the lid is no input that would light it. Lighting it is a
+        // wake, and runWake clears displaysBlank, so the face and key lanes
+        // stop parking as if it were dark.
         root.runWake(idleBlankTimer.resumeMs)
       } else if (slept || !root.fingerprintPaused || --ticksLeft <= 0) {
         stop()
@@ -1362,9 +1364,10 @@ Item {
     function onScreensChanged() {
       // A panel coming back is a display turning on that runWake did not ask
       // for, so the face and key lanes stop parking as if it were still dark.
-      root.displaysBlank = false
+      // One going away lights nothing: the panels left stay as they were.
       var screens = root.realScreenCount()
       if (screens > root.knownScreenCount) {
+        root.displaysBlank = false
         root.resumeFingerprint()
         if (root.lockRequested) root.armBlankTimer()
       }
