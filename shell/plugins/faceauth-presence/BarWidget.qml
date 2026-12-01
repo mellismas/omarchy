@@ -2,6 +2,7 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 // The walk-away lock has two modes. Default keeps the session open while
@@ -178,7 +179,7 @@ BarWidget {
       Text {
         textFormat: Text.PlainText
         text: I18n.t("facePresence.title")
-        color: Qt.darker(root.bar ? root.bar.foreground : Color.foreground, 1.3)
+        color: Qt.darker(root.bar ? root.bar.foreground : Commons.Color.foreground, 1.3)
         font.family: root.bar ? root.bar.fontFamily : Style.font.family
         font.pixelSize: Style.font.caption
         width: parent.width
@@ -199,7 +200,7 @@ BarWidget {
             width: parent.width
             leftAlign: true
             text: parent.modelData.label
-            foreground: root.bar ? root.bar.foreground : Color.foreground
+            foreground: root.bar ? root.bar.foreground : Commons.Color.foreground
             fontSize: Style.font.bodySmall
             selected: parent.modelData.value === root.mode
             enabled: parent.modelData.value !== "secure" || root.secureAvailable
@@ -211,7 +212,7 @@ BarWidget {
           Text {
             textFormat: Text.PlainText
             text: parent.modelData.value !== "secure" || root.secureAvailable ? parent.modelData.hint : root.secureUnavailableHint
-            color: Qt.darker(root.bar ? root.bar.foreground : Color.foreground, 1.4)
+            color: Qt.darker(root.bar ? root.bar.foreground : Commons.Color.foreground, 1.4)
             font.family: root.bar ? root.bar.fontFamily : Style.font.family
             font.pixelSize: Style.font.caption
             wrapMode: Text.WordWrap

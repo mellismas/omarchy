@@ -33,14 +33,20 @@ assert(!/pkexec|floating-terminal|"sudo"/.test(qml), 'no privilege and no termin
 // tearing it down, so every binding that reads the bar holds with no bar.
 const barReads = qml.split('\n').map(l => l.match(/^\s*[\w.]+:\s*(.*(?:\broot\.|(?<![\w.]))bar\.\w[\s\S]*)$/)).filter(Boolean).map(m => m[1])
 assert(barReads.length > 0, 'the widget takes its colors and font from the bar')
+// Under Qt 6.12 a bare Color names QtQuick's own Color type, which has no
+// palette, so the fallback must go through Commons.Color, as the bar's own
+// widgets do; the bare Color here models QtQuick's and holds nothing.
+assert(/^import qs\.Commons as Commons$/m.test(qml), 'the widget imports Commons under its own name for the palette')
 for (const expr of barReads) {
   let threw = null
+  let value
   try {
-    new Function('root', 'bar', 'Qt', 'Color', 'Style', 'return (' + expr + ')')({ bar: null }, null, { darker: c => c }, { foreground: '#ffffff' }, { font: { family: 'sans' } })
+    value = new Function('root', 'bar', 'Qt', 'Color', 'Commons', 'Style', 'return (' + expr + ')')({ bar: null }, null, { darker: c => c }, {}, { Color: { foreground: '#ffffff' } }, { font: { family: 'sans' } })
   } catch (e) {
     threw = e.message
   }
   assert(threw === null, 'with no bar, ' + expr + ' still holds', threw)
+  assert(value !== undefined, 'with no bar, ' + expr + ' falls back to a real value')
 }
 
 // The poll is slow: every one is a daemon connection, and thirty seconds of
