@@ -372,6 +372,14 @@ Item {
     nextDrive()
   }
 
+  // The deferred cancel of a face refusal ends the flow that was refused and
+  // nothing else: a new request, or a drive that took the card while the
+  // refused flow ended on its own, is not this refusal's to cancel.
+  function cancelRefusal(flow) {
+    if (!refusing || driveDevice !== "" || !polkitAgent || polkitAgent.flow !== flow) return
+    cancelRequest()
+  }
+
   function triggerFailureFeedback() {
     submitted = false
     errorFlash = true
@@ -531,7 +539,8 @@ Item {
       if (root.faceConfigured && !root.submitted) {
         console.log("omarchy polkit: face consent refused, cancelling the request")
         root.refusing = true
-        Qt.callLater(root.cancelRequest)
+        var refused = root.polkitAgent.flow
+        Qt.callLater(function() { root.cancelRefusal(refused) })
         return
       }
       root.syncFromFlow()

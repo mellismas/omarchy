@@ -208,6 +208,7 @@ const makeScope = () => {
     refreshLidState: () => {},
     triggerFailureFeedback: () => {},
     refocus: () => {},
+    console: { log: () => {} },
     Qt: { callLater: () => {} },
     get cancelledCount() { return cancelled },
   }
@@ -225,6 +226,8 @@ const makeScope = () => {
     extractFn('dismissPolkit', false),
     extractFn('beginFlow'),
     extractFn('cancelRequest'),
+    extractFn('cancelRefusal', false),
+    extractFn('onAuthenticationFailed'),
     succeededBody,
     cancelledBody,
     `function onAgentActiveChanged(isActive) { ${activeHandler} }`,
@@ -335,7 +338,40 @@ assert(reload && /^\s*agentLoader\.active = true\s*$/.test(reload[1]), 'reloadAg
 const failed = agent.match(/function onAuthenticationFailed\(\) \{([\s\S]*?)\n    \}/)
 assert(failed, 'the agent handles authenticationFailed')
 assert(/if \(root\.faceConfigured && !root\.submitted\)/.test(failed[1]), 'a failure in face mode with nothing submitted is the face refusal')
-assert(/Qt\.callLater\(root\.cancelRequest\)/.test(failed[1]), 'the agent cancels the request, deferred past the flow restart')
+// The cancel is deferred past the flow restart, and lands only on the flow
+// that was refused: a drive that took the card as that flow ended, or the
+// next request, is left alone.
+const faceRefusal = () => {
+  const s = makeScope()
+  Object.assign(s, { faceConfigured: true, submitted: false, responseRequired: false })
+  s.beginFlow()
+  s.later = []
+  s.Qt.callLater = f => { s.later.push(f) }
+  s.onAuthenticationFailed()
+  return s
+}
+{
+  const s = faceRefusal()
+  assert(s.later.length === 1 && s.cancelledCount === 0 && !s.isDialogVisible(), 'a face refusal defers its cancel and shows nothing meanwhile')
+  s.later.shift()()
+  assertEqual(s.cancelledCount, 1, 'the deferred cancel ends the refused request')
+}
+{
+  const s = faceRefusal()
+  s.driveQueue = [{ device: '/dev/sdb1', label: 'Backup' }]
+  s.onAuthenticationRequestCancelled()
+  assertEqual(s.driveDevice, '/dev/sdb1', 'a queued drive takes the card as the refused request ends')
+  s.later.shift()()
+  assert(s.driveDevice === '/dev/sdb1' && s.isDialogVisible(), 'the refusal\'s deferred cancel leaves that drive asking', JSON.stringify({ drive: s.driveDevice }))
+}
+{
+  const s = faceRefusal()
+  let nextCancelled = 0
+  s.polkitAgent.flow = { message: '', cancelAuthenticationRequest: () => { nextCancelled += 1 } }
+  s.beginFlow()
+  s.later.shift()()
+  assert(nextCancelled === 0 && !s.dismissed, 'the refusal\'s deferred cancel never ends the next request', JSON.stringify({ nextCancelled, dismissed: s.dismissed }))
+}
 assert(/root\.refusing = true/.test(failed[1]), 'the agent marks the refusal before the cancel lands')
 assert(/dialogVisible: \(agentActive && !dismissed && !faceMode && !refusing\) \|\| driveDevice !== ""/.test(agent), 'the dialog stays hidden while a face refusal is being canceled')
 assert(failed[1].indexOf('return') !== -1 && failed[1].indexOf('return') < failed[1].indexOf('root.triggerFailureFeedback()'), 'no failure feedback is shown for a face refusal')
