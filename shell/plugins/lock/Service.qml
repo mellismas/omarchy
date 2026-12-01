@@ -2,10 +2,12 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 import Quickshell.Services.Pam
+import Quickshell.Services.UPower
 import Quickshell.Wayland
 import qs.Commons
 import qs.Commons as Commons
 import "FingerprintModel.js" as FingerprintModel
+import "LockFaceModel.js" as LockFaceModel
 
 Item {
   id: root
@@ -23,6 +25,7 @@ Item {
   property bool pendingSessionLock: false
   property bool authenticatingPassword: false
   property bool fingerprintAuthenticating: false
+  property bool faceAuthenticating: false
   property bool passwordPamConfigured: false
   property bool fingerprintConfigured: false
   property int fingerprintUnreachedStreak: 0
@@ -46,6 +49,21 @@ Item {
   property int fingerprintRetryBackoffMs: 0
   // Outputs the lock last saw, so only a display arriving counts as a wake.
   property int knownScreenCount: 0
+  property bool faceConfigured: false
+  property bool fido2Configured: false
+  // The face daemon runs the key lane for this user (its key_lane answer,
+  // asked without the camera): with the daemon down from the start of the
+  // lock or the lane withheld, no lane and no hint, whatever the PAM file
+  // says. Once offered, the lane stays for the whole lock: only the
+  // daemon's own "not available" withdraws it.
+  property bool keyUnlockAvailable: false
+  // faceauth is not running: `faceauth key-lane` found no daemon (its
+  // socket missing, or nothing listening on it). Face and key are hidden
+  // and the lock says to use the password, until the next well-formed
+  // answer. A busy or unreadable answer changes nothing.
+  property bool faceauthDown: false
+  readonly property bool fido2Available: fido2Configured && keyUnlockAvailable && !faceauthDown
+  property bool fido2Authenticating: false
   property bool previewVisible: false
   property string enteredPassword: ""
   property string pendingPassword: ""
@@ -59,10 +77,35 @@ Item {
   property string backgroundSignature: ""
   property string lastEvent: "init"
   property string lastEventAt: ""
+  // What the lock last asked the panels to do. The face and key lanes park
+  // while it is dark: nobody is in front of a blank panel to scan.
+  property bool displaysBlank: false
   readonly property bool videoBackground: Util.isVideoPath(backgroundPath)
   property bool strandedLock: false
   property bool strandedLockResolved: false
 
+  // How long the panel stays lit after a lock. A lock the presence watch took
+  // keeps it lit for ten minutes: the owner may be a few feet away and wants
+  // to see the screen waiting for them.
+  readonly property int blankDelayDefaultMs: 5000
+  readonly property int blankDelayPresenceMs: 600000
+  property int blankDelayMs: 5000
+  // A lock gets one presence-lit window. The daemon asks for it once, when
+  // the owner walks away; every later `lockPresence` on the same lock keeps
+  // the ordinary blank timer, so no process of this uid can hold the panel
+  // lit (and the face scan, camera and illuminator with it) by repeating the
+  // call. Cleared when the lock ends.
+  property bool presenceLitUsed: false
+  // The face cascade (LockFaceModel.js): a short probe on a cadence, dark
+  // panel or lit, and a full scan only for a face near enough to judge,
+  // likely the owner's and turned to the screen. The daemon sends its cadence table with each probe
+  // reply; the power state picks the entry, read the way the lock wallpaper
+  // reads it for power saving.
+  property var faceCadence: LockFaceModel.defaultCadence()
+  readonly property var batteryService: shell && shell.services ? shell.firstPartyServiceFor("omarchy.battery") : null
+  readonly property string powerProfile: batteryService ? batteryService.activePowerProfile : ""
+  readonly property real faceProbeSeconds: LockFaceModel.cadenceSeconds(faceCadence, UPower.onBattery, powerProfile)
+  readonly property string faceState: !faceConfigured ? "" : (faceAuthenticating ? "scanning" : (displaysBlank ? "probing" : "idle"))
   readonly property bool locked: lockRequested || sessionLock.locked || sessionLock.secure
   readonly property bool sessionLocked: locked || strandedLock
   function syncSessionLocked() {
@@ -78,7 +121,7 @@ Item {
   function currentlyLocked() {
     return lockRequested || sessionLock.locked || sessionLock.secure
   }
-  readonly property bool authenticating: authenticatingPassword || fingerprintAuthenticating
+  readonly property bool authenticating: authenticatingPassword || fingerprintAuthenticating || faceAuthenticating
   // A prompt clears the unavailable notice before the attempt finishes.
   readonly property bool fingerprintUnavailable: FingerprintModel.isUnavailable(fingerprintProbeStreak) || (fingerprintConfigured && (!fingerprintAttemptReachedDevice || fingerprintAttemptFastError) && FingerprintModel.isUnavailable(fingerprintUnreachedStreak))
 
@@ -198,6 +241,15 @@ Item {
     console.log("omarchy lock " + lastEventAt + " " + event)
   }
 
+  // The face lane logs to the console only. `lastEvent` is read back by the
+  // `lock status` IPC, which answers any process of this uid, and a probe
+  // verdict there ("attentive, waking", "present but not attentive") would
+  // tell such a process whether the owner is at the machine and looking at
+  // it while it is locked. The coarse `authenticating` flag is all it gets.
+  function logFaceEvent(event) {
+    console.log("omarchy lock " + new Date().toISOString() + " " + event)
+  }
+
   function resetAuthenticationState() {
     enteredPassword = ""
     pendingPassword = ""
@@ -218,8 +270,19 @@ Item {
     fingerprintRetryTimer.stop()
     fingerprintReachTimer.stop()
     fingerprintResumeTimer.stop()
+    faceAuthenticating = false
+    faceRetryTimer.stop()
+    fido2Authenticating = false
+    fido2RetryTimer.stop()
+    // Each lock learns afresh from its own probes whether the key lane is
+    // there, so a daemon gone since the last lock shows no lane.
+    keyUnlockAvailable = false
+    keyLaneRetried = false
+    faceauthDown = false
     if (passwordPam.active) passwordPam.abort()
     if (fingerprintPam.active) fingerprintPam.abort()
+    if (facePam.active) facePam.abort()
+    if (fido2Pam.active) fido2Pam.abort()
   }
 
   function beginLock() {
@@ -229,9 +292,15 @@ Item {
     }
 
     resetAuthenticationState()
+    presenceLitUsed = false
     lockRequested = true
     armBlankTimer()
     logEvent("lock-requested")
+    // Before the lock is up: the reserved channel tells the daemon the lock
+    // screen is coming, which takes the face window off the key, and holds
+    // that for the whole lock (round 7).
+    openLockChannel()
+    queryKeyLane()
     queueSessionLock()
 
     Qt.callLater(function() {
@@ -245,29 +314,39 @@ Item {
   function finishUnlock() {
     if (!root.currentlyLocked()) return
 
+    closeLockChannel()
     lockRequested = false
     pendingSessionLock = false
     sessionLockStabilizeTimer.stop()
     pendingSessionLockTimer.stop()
     resetAuthenticationState()
     idleBlankTimer.stop()
+    blankDelayMs = blankDelayDefaultMs
+    presenceLitUsed = false
     sessionLock.locked = false
     syncSessionLocked()
     logEvent("unlocked")
     runWake()
   }
 
+  // A resume asks for its own run-up; otherwise the lock's delay applies (the
+  // walk-away window, or the ordinary few seconds). Both resume callers run
+  // only once that window is spent, so a resume never grants a fresh one.
   function armBlankTimer(delayMs) {
-    idleBlankTimer.interval = delayMs || idleBlankTimer.idleMs
+    idleBlankTimer.interval = delayMs || blankDelayMs
     idleBlankTimer.armedAt = Date.now()
     idleBlankTimer.restart()
   }
 
   function runWake() {
+    root.displaysBlank = false
     if (!wakeProcess.running) wakeProcess.running = true
     if (lockRequested) armBlankTimer()
     resumeFingerprint()
     nudgeFingerprint()
+    // A key, a click or a move on the lock view lands here: a hands-on wake
+    // scans at once, without waiting for the probe or its verdict.
+    startFace()
   }
 
   // An attempt already running is left to finish under its own timeouts, so
@@ -358,7 +437,13 @@ Item {
   }
 
   function runBlank() {
+    root.displaysBlank = true
     pauseFingerprint()
+    // A face scan drives the IR camera and its illuminator while armed; a
+    // blanked panel means nobody is in front of it, so stop until wake.
+    faceRetryTimer.stop()
+    faceAuthenticating = false
+    if (facePam.active) facePam.abort()
     if (!blankProcess.running) blankProcess.running = true
   }
 
@@ -476,6 +561,192 @@ Item {
     }
   }
 
+  // Face authentication: a third PAM stack, omarchy-lock-face, on its own lane
+  // like the fingerprint one. Typing a password preempts nothing here because
+  // the daemon answers within its own timeout; the stacks run independently.
+  // When the daemon answers at once (a cooldown hold, a busy camera, an
+  // error) an attempt costs twenty milliseconds, and any path that starts
+  // the next one on completion would spin. No scan starts within a second
+  // of the last start; the retry timer takes it instead. A scan starts from
+  // a probe that found the owner's face likely and turned to the screen, or
+  // from a hands-on wake.
+  property double lastFaceStartAt: 0
+
+  function startFace() {
+    if (!lockRequested || !sessionLock.secure || !faceConfigured || faceauthDown) return
+    if (displaysBlank) return
+    if (facePam.active || faceAuthenticating) return
+    if (Date.now() - lastFaceStartAt < 1000) {
+      faceRetryTimer.restart()
+      return
+    }
+    lastFaceStartAt = Date.now()
+
+    faceAuthenticating = true
+    if (!facePam.start()) {
+      faceAuthenticating = false
+      logFaceEvent("face-start-failed")
+      return
+    }
+    logFaceEvent("face-started")
+  }
+
+  // FIDO2: a fourth PAM stack, omarchy-lock-fido2, on its own lane like the
+  // fingerprint and face ones, so a touch of a registered key unlocks. The
+  // stack is the face daemon's key-unlock line, never pam_u2f: the daemon
+  // runs the key check itself, only while the session is locked, and keeps
+  // its consent window off the key meanwhile, so a touch here can only
+  // unlock. FIDO2 setup writes the service (with face set up) and both
+  // removals delete it; the lane runs only while it exists and the daemon's
+  // probe says the lane is there. The daemon's check waits for a touch up
+  // to its own deadline and answers at once when it cannot run; either way
+  // the lane asks again two seconds after an attempt ends, for as long as
+  // the session is locked and its displays are lit.
+  function startFido2() {
+    if (!lockRequested || !sessionLock.secure || !fido2Available) return
+    if (displaysBlank) return
+    if (fido2Pam.active || fido2Authenticating) return
+
+    fido2Authenticating = true
+    if (!fido2Pam.start()) {
+      fido2Authenticating = false
+      fido2RetryTimer.restart()
+    }
+  }
+
+  // The key is asked only while the lock's displays are lit (round 19,
+  // live test 2), as the face scan is: a dark lock is nobody at the
+  // keyboard, and a key asked all night blinks all night and logs a check
+  // every half minute. Blanking ends the attempt, so the daemon stops its
+  // check and cancels the key's wait; a wake (a key, a click, a move, or
+  // the face probe finding the owner) asks again at once.
+  function pauseFido2() {
+    fido2RetryTimer.stop()
+    fido2Authenticating = false
+    if (fido2Pam.active) fido2Pam.abort()
+  }
+
+  onDisplaysBlankChanged: {
+    if (displaysBlank) root.pauseFido2()
+    else root.startFido2()
+  }
+
+  // The lock screen's reserved channel to faceauthd (round 7): one
+  // long-lived connection, outside the daemon's connection limits, held for
+  // the whole lock. While it is open the user's key approvals are latched,
+  // so a touch while locked can only unlock. The unlock writes "unlocked",
+  // the graceful close; any other end is a drop, which keeps them latched
+  // until a later lock closes gracefully. Nothing here kills it.
+  function openLockChannel() {
+    if (!lockRequested || !(faceConfigured || fido2Configured)) return
+    if (!lockChannelProc.running) lockChannelProc.running = true
+  }
+
+  // The channel is reconciled, not only opened as the lock begins
+  // (round 8): whenever the configuration loads or changes while locked,
+  // and every two seconds while the lock stands, with the key lane
+  // question (lockChannelReconcileTimer), so a lock that began before the
+  // PAM services were read still gets its channel. openLockChannel opens
+  // at most one.
+  onFaceConfiguredChanged: root.openLockChannel()
+  onFido2ConfiguredChanged: root.openLockChannel()
+
+  function closeLockChannel() {
+    lockChannelRetryTimer.stop()
+    if (lockChannelProc.running) lockChannelProc.write("unlocked\n")
+  }
+
+  // A channel that ended while the lock stands (the daemon restarted, or it
+  // could not open) is opened again a second later.
+  function handleLockChannelExit() {
+    if (lockRequested) lockChannelRetryTimer.restart()
+  }
+
+  // Ask the daemon whether the key lane is there, without the camera, at
+  // the lock and every two seconds while it stands, whatever the answer:
+  // it shows the lane. The reserved channel above keeps the key off
+  // approvals (round 7).
+  function queryKeyLane() {
+    if (!lockRequested || !(faceConfigured || fido2Configured)) return
+    if (!keyLaneProc.running) keyLaneProc.running = true
+  }
+
+  // A well-formed answer sets the lane; "not running" (no daemon at all)
+  // hides face and key until the next well-formed answer; anything else (no
+  // reply, a busy or failing daemon) leaves both as they are, and is asked
+  // again at once, once, rather than at the next tick: every question
+  // latches the daemon's hold, so a dropped one would otherwise leave the
+  // latch a tick short.
+  property bool keyLaneRetried: false
+
+  function handleKeyLaneReply(text) {
+    var available = LockFaceModel.parseKeyLane(text)
+    if (available === null) {
+      if (!keyLaneRetried) {
+        keyLaneRetried = true
+        Qt.callLater(queryKeyLane)
+      }
+      return
+    }
+    keyLaneRetried = false
+    if (available === "down") {
+      keyUnlockAvailable = false
+      if (!faceauthDown) logEvent("key-lane=not-running")
+      faceauthDown = true
+      return
+    }
+    if (faceauthDown) logEvent("key-lane=running")
+    faceauthDown = false
+    if (available === keyUnlockAvailable) return
+    keyUnlockAvailable = available
+    logEvent("key-lane=" + available)
+    startFido2()
+  }
+
+  // onError and onCompleted can both fire; settle each attempt once.
+  function settleFido2(result) {
+    if (!fido2Authenticating) return
+    fido2Authenticating = false
+    if (!lockRequested) return
+    if (result === PamResult.Success) finishUnlock()
+    else fido2RetryTimer.restart()
+  }
+
+  function handleFaceFinished(result) {
+    faceAuthenticating = false
+    logFaceEvent("face-finished: " + (result === PamResult.Success ? "success" : "result=" + result))
+
+    if (!lockRequested) return
+    // A miss goes back to the probe, which starts over now that no scan
+    // runs: the next look is a full cadence away and nothing rescans at once.
+    if (result === PamResult.Success) {
+      finishUnlock()
+    }
+  }
+
+  // One probe reply, dark panel or lit. Only a face near enough to judge,
+  // likely the owner's and turned to the screen starts the full scan, waking
+  // a dark panel for it; no face, one too far away, one unlikely to be the
+  // owner's or one turned away changes nothing and waits for the next probe.
+  function handleProbeReply(text) {
+    var reply = LockFaceModel.parseProbe(text)
+    if (reply.cadence) faceCadence = reply.cadence
+    if (!lockRequested || faceAuthenticating) return
+    var action = LockFaceModel.probeAction(reply)
+    if (action !== "scan") {
+      if (action !== "no-face") logFaceEvent("face-probe: " + action + " (" + Math.round(reply.facePx) + " px), staying " + (displaysBlank ? "dark" : "idle"))
+      return
+    }
+    logFaceEvent("face-probe: likely and attentive, " + (displaysBlank ? "waking to scan" : "scanning"))
+    if (displaysBlank) runWake()
+    else startFace()
+  }
+
+  function probeFace() {
+    if (!lockRequested || !faceConfigured || faceauthDown || previewVisible || faceAuthenticating) return
+    if (!faceProbeProc.running) faceProbeProc.running = true
+  }
+
   WlSessionLock {
     id: sessionLock
 
@@ -488,6 +759,8 @@ Item {
         sessionLockStabilizeTimer.stop()
         pendingSessionLockTimer.stop()
         root.startFingerprint()
+        root.startFido2()
+        root.probeFace()
       }
     }
 
@@ -501,6 +774,7 @@ Item {
       }
 
       if (!locked && root.lockRequested) {
+        root.closeLockChannel()
         root.lockRequested = false
         root.pendingSessionLock = false
         sessionLockStabilizeTimer.stop()
@@ -529,6 +803,11 @@ Item {
         wallpaperDecodeSize: Qt.size(wallpaperRequest.width, wallpaperRequest.height)
         fingerprintConfigured: root.fingerprintConfigured || root.fingerprintUnavailable
         fingerprintUnavailable: root.fingerprintUnavailable
+        faceConfigured: root.faceConfigured && !root.faceauthDown
+        faceState: root.faceState
+        fido2Available: root.fido2Available
+        keyLaneDark: root.displaysBlank
+        faceauthDown: root.faceauthDown
         authenticatingPassword: root.authenticatingPassword
         failureMessage: root.failureMessage
         failedAttempts: root.failedAttempts
@@ -568,6 +847,11 @@ Item {
       wallpaperDecodeSize: Qt.size(wallpaperRequest.width, wallpaperRequest.height)
       fingerprintConfigured: root.fingerprintConfigured || root.fingerprintUnavailable
       fingerprintUnavailable: root.fingerprintUnavailable
+      faceConfigured: root.faceConfigured && !root.faceauthDown
+      faceState: root.faceState
+      fido2Available: root.fido2Available
+      keyLaneDark: root.displaysBlank
+      faceauthDown: root.faceauthDown
       authenticatingPassword: false
       failureMessage: ""
       failedAttempts: 0
@@ -760,6 +1044,140 @@ Item {
     onTriggered: root.timeoutFingerprintReach()
   }
 
+  PamContext {
+    id: fido2Pam
+    config: "omarchy-lock-fido2"
+    user: root.userName
+
+    // The lane answers no question; the daemon's line asks none, so a
+    // prompt means the stack is not the one setup wrote, and it ends the
+    // attempt (abort() gives no completion signal, so it is settled here).
+    onResponseRequiredChanged: {
+      if (!responseRequired) return
+      abort()
+      root.settleFido2(PamResult.Failed)
+    }
+
+    onCompleted: function(result) {
+      root.settleFido2(result)
+    }
+
+    onError: function(error) {
+      root.settleFido2(PamResult.Failed)
+    }
+  }
+
+  Timer {
+    id: fido2RetryTimer
+    interval: 2000
+    repeat: false
+    onTriggered: root.startFido2()
+  }
+
+  Process {
+    id: lockChannelProc
+    command: ["/usr/bin/faceauth", "lock-channel", "--user", root.userName]
+    stdinEnabled: true
+    onExited: root.handleLockChannelExit()
+  }
+
+  Timer {
+    id: lockChannelRetryTimer
+    interval: 1000
+    repeat: false
+    onTriggered: root.openLockChannel()
+  }
+
+  Timer {
+    id: lockChannelReconcileTimer
+    interval: 2000
+    repeat: true
+    running: root.lockRequested
+    onTriggered: root.openLockChannel()
+  }
+
+  // The daemon's answer on the key lane, asked without the camera.
+  Process {
+    id: keyLaneProc
+    command: ["/usr/bin/faceauth", "key-lane", "--user", root.userName]
+    stdout: StdioCollector {
+      id: keyLaneStdout
+      waitForEnd: true
+    }
+    onExited: root.handleKeyLaneReply(keyLaneStdout.text)
+  }
+
+  Timer {
+    id: keyLaneTimer
+    interval: 2000
+    repeat: true
+    running: root.lockRequested
+    onTriggered: root.queryKeyLane()
+  }
+
+  // FIDO2 setup writes this PAM service (only with face set up) and both
+  // removals delete it: its presence is half of the lane's "available"
+  // check, the daemon's key_lane answer the other half.
+  FileView {
+    path: "/etc/pam.d/omarchy-lock-fido2"
+    watchChanges: true
+    printErrors: false
+    onLoaded: {
+      root.fido2Configured = true
+      root.startFido2()
+    }
+    onLoadFailed: root.fido2Configured = false
+    onFileChanged: reload()
+  }
+
+  PamContext {
+    id: facePam
+    config: "omarchy-lock-face"
+    user: root.userName
+
+    onCompleted: function(result) {
+      root.handleFaceFinished(result)
+    }
+
+    onError: function(error) {
+      root.faceAuthenticating = false
+      root.logFaceEvent("face-error: " + error)
+    }
+  }
+
+  // The probe: one short look every faceProbeSeconds while locked, dark
+  // panel or lit. It stops while a scan runs and starts over when the scan
+  // ends, so a miss waits a full cadence for the next look. The first look
+  // comes when the lock turns secure.
+  Timer {
+    id: faceProbeTimer
+    interval: Math.round(root.faceProbeSeconds * 1000)
+    repeat: true
+    running: root.lockRequested && root.faceConfigured && !root.faceauthDown && !root.previewVisible && !root.faceAuthenticating
+    onTriggered: root.probeFace()
+  }
+
+  Process {
+    id: faceProbeProc
+    command: ["/usr/bin/faceauth", "probe", "--user", root.userName]
+    stdout: StdioCollector {
+      id: faceProbeStdout
+      waitForEnd: true
+    }
+    onExited: root.handleProbeReply(faceProbeStdout.text)
+  }
+
+  // Setup writes this PAM service only once a face is enrolled, so its presence
+  // is the "configured" check (the templates themselves are root-only).
+  FileView {
+    path: "/etc/pam.d/omarchy-lock-face"
+    watchChanges: true
+    printErrors: false
+    onLoaded: root.faceConfigured = true
+    onLoadFailed: root.faceConfigured = false
+    onFileChanged: reload()
+  }
+
   Process {
     id: readlinkProc
     command: ["bash", "-c", "path=$(readlink -f -- \"$1\") && printf '%s\\n%s\\n' \"$path\" \"$(stat -Lc '%y:%s:%i' -- \"$path\" 2>/dev/null)\"", "_", root.currentBackgroundLink]
@@ -814,6 +1232,15 @@ Item {
     onTriggered: root.refreshFingerprintStatus()
   }
 
+  // Only spaces scan starts: a scan asked for within a second of the last
+  // start waits here for the rest of that second.
+  Timer {
+    id: faceRetryTimer
+    interval: 1000
+    repeat: false
+    onTriggered: root.startFace()
+  }
+
   Process {
     id: strandedLockCheckProc
     // $PPID is this shell: a crash re-execs in place, so its pid is the one to skip.
@@ -858,9 +1285,16 @@ Item {
         root.armBlankTimer(resumeMs)
         return
       }
-      // Only a password check in flight should hold the display up. The
-      // fingerprint PAM stays armed for the whole lock, so gating on
-      // `authenticating` here would keep the panel lit until unlock.
+      // A password check in flight holds the display up, and so does a face
+      // attempt or a start waiting out its second: blanking canceled the
+      // scan mid-attempt and the probe woke the panel again, one attempt per
+      // wake. A miss hands back to the probe, so the hold ends with the scan.
+      // The fingerprint PAM stays armed for the whole lock, so gating on
+      // `authenticating` would keep it lit forever.
+      if (root.faceAuthenticating || faceRetryTimer.running) {
+        root.armBlankTimer()
+        return
+      }
       if (root.lockRequested && !root.authenticatingPassword) root.runBlank()
     }
   }
@@ -915,6 +1349,9 @@ Item {
   Connections {
     target: Quickshell
     function onScreensChanged() {
+      // A panel coming back is a display turning on that runWake did not ask
+      // for, so the face and key lanes stop parking as if it were still dark.
+      root.displaysBlank = false
       var screens = root.realScreenCount()
       if (screens > root.knownScreenCount) {
         root.resumeFingerprint()
@@ -969,7 +1406,32 @@ Item {
       if (!root.passwordPamConfigured) return "missing-pam"
       // omarchy-system-sleep-lock asks for the lock before every suspend.
       if (root.currentlyLocked()) root.noteSleepRequested()
+      // Only a new lock takes the ordinary blank delay. The daemon's lock
+      // helper calls lockPresence and then this, and resetting the delay on
+      // the lock already up cut the walk-away lit window to a few seconds at
+      // the next wake.
+      if (!root.currentlyLocked()) root.blankDelayMs = root.blankDelayDefaultMs
       if (!root.currentlyLocked() && !root.beginLock()) return "failed"
+      return "ok"
+    }
+
+    // A lock taken because the owner walked away: keep the panel lit for ten
+    // minutes so the waiting screen is visible from across the room. The lit
+    // window is granted once per lock; a repeat on a lock that already had
+    // one only locks (a no-op when locked) and leaves the blank timer alone.
+    function lockPresence(): string {
+      if (!root.passwordPamConfigured) return "missing-pam"
+      if (root.currentlyLocked()) {
+        if (root.presenceLitUsed) return "ok"
+        root.presenceLitUsed = true
+        root.blankDelayMs = root.blankDelayPresenceMs
+        root.armBlankTimer()
+        return "ok"
+      }
+      if (!root.beginLock()) return "failed"
+      root.presenceLitUsed = true
+      root.blankDelayMs = root.blankDelayPresenceMs
+      root.armBlankTimer()
       return "ok"
     }
 
@@ -977,6 +1439,9 @@ Item {
       return root.currentlyLocked() ? "true" : "false"
     }
 
+    // Same-uid callers read this. Lock lifecycle only: the face lane never
+    // writes `lastEvent` (see logFaceEvent), so nothing here says whether a
+    // face is in front of the camera.
     function status(): string {
       return JSON.stringify({
         locked: root.currentlyLocked(),

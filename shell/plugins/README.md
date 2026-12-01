@@ -42,6 +42,9 @@ User-installed plugins live alongside these conceptually but on disk under
 | OSD           | `omarchy.osd`             | `panel`                 | `osd/Osd.qml`                         |
 | Polkit agent  | `omarchy.polkit`          | `service`               | `polkit/PolkitAgent.qml`              |
 | Dock          | `omarchy.dock`            | `service`               | `dock/Dock.qml`                       |
+| Face consent  | `omarchy.faceauth`        | `overlay`               | `faceauth/Consent.qml`                |
+| Face enrolment | `omarchy.faceauth.enrol` | `overlay`               | `faceauth-enrol/Enrol.qml`            |
+| Face presence | `omarchy.faceauth.presence` | `bar-widget`          | `faceauth-presence/BarWidget.qml`     |
 
 First-party bar-only widgets also carry manifests next to their QML files,
 e.g. `bar/widgets/Workspaces.manifest.json`. Rich popup widgets live in their
@@ -86,10 +89,11 @@ The carousel renders only the slices that fit on the screen plus one prefetch sl
 
 ## Lock screen
 
-Session-lock surface using Quickshell's native `WlSessionLock` and two
-separate PAM services: `omarchy-lock-password` for password auth and,
+Session-lock surface using Quickshell's native `WlSessionLock` and up to
+three separate PAM services: `omarchy-lock-password` for password auth and,
 only when fingerprints are enrolled, `omarchy-lock-fingerprint` for
-fingerprint auth. It mirrors the previous lock screen field dimensions,
+fingerprint auth, and, only when a face is enrolled, `omarchy-lock-face`
+for face auth. It mirrors the previous lock screen field dimensions,
 colors, blurred wallpaper, placeholder, and Hyprland-driven corners.
 The plugin sets `keepLoaded: true` so a plugin hot-reload (for example
 an installed bar widget changing on disk) does not destroy the lock

@@ -1,0 +1,166 @@
+#!/bin/bash
+
+# omarchy:summary=Remove face authentication from the lock screen, sudo, and polkit
+# omarchy:args=[--keep-templates]
+# omarchy:requires-sudo=true
+
+set -e
+
+keep_templates=0
+for arg in "$@"; do
+  case $arg in
+    --keep-templates) keep_templates=1 ;;
+    *)
+      # An unknown flag must abort before anything is deleted; a typo once
+      # wiped a user's data in another project because the flag was ignored.
+      echo "Usage: omarchy remove security face [--keep-templates]" >&2
+      exit 1
+      ;;
+  esac
+done
+
+source "$OMARCHY_PATH/install/helpers/pam-stack.sh"
+
+if (( EUID == 0 )); then
+  echo "Run omarchy-remove-security-face as your user, not under sudo (it asks for sudo where needed)." >&2
+  exit 1
+fi
+target_user=$USER
+marker_dir=/var/backups/faceauth
+created_marker=$marker_dir/polkit-1.created-by-faceauth
+
+# Only our face line goes, as the fingerprint and FIDO2 removals do, and the
+# face daemon's key-fallback line turns back into the pam_u2f line it stood
+# for, with the same options, so the key keeps working for sudo and polkit
+# without face; whatever else is in the stack, including lines added after
+# setup, stays where it was. The edit is one of the shared PAM edits
+# (install/helpers/pam-stack.sh): the whole file replaced in one step,
+# under the machine-wide lock.
+strip_face_line() {
+  local file="$1" status=0
+  [[ -f $file ]] || return 0
+  pam_stack_needed "$file" unface "" || return 0
+  if grep -qE '^[^#]*pam_faceauth\.so.*[[:space:]]key-fallback([[:space:]]|$)' "$file"; then
+    echo "Removing face authentication from ${file##*/}; the security key goes back to its own FIDO2 line..."
+  else
+    echo "Removing face authentication from ${file##*/}..."
+  fi
+  pam_stack_place "$file" unface "" || status=$?
+  if (( status == 2 )); then
+    echo -e "\e[31m${file##*/} could not be changed as intended and was left as it was.\e[0m" >&2
+    return 1
+  fi
+}
+
+# The polkit override setup created goes whole while it still matches
+# setup's copy, checked and removed under the PAM edit lock.
+remove_created_polkit_locked() {
+  [[ -f /etc/pam.d/polkit-1 ]] && sudo cmp -s - "$created_marker" </etc/pam.d/polkit-1 || return 1
+  echo "Removing the polkit override that setup created..."
+  sudo rm -f /etc/pam.d/polkit-1 "$created_marker" || return 2
+}
+
+echo -e "\e[32mRemoving face authentication.\n\e[0m"
+
+# PAM first, always, whatever else is chosen: dropping the module while the
+# stacks reference it would leave them unable to authenticate. The lock
+# screen's key lane goes first of all: it is the daemon's own line, and
+# FIDO2 setup writes it only while face is set up.
+if [[ -e /etc/pam.d/omarchy-lock-fido2 || -L /etc/pam.d/omarchy-lock-fido2 ]]; then
+  echo "Removing the lock screen's security key lane, which runs through face authentication..."
+  pam_stack_remove /etc/pam.d/omarchy-lock-fido2
+fi
+strip_face_line /etc/pam.d/sudo
+# Setup created polkit's override and nothing has touched it since:
+# deleting it returns polkit to the vendor stack. The marker is the copy
+# setup kept of what it wrote; a marker from an older setup is empty and
+# never matches.
+polkit_status=1
+if sudo test -f "$created_marker" && [[ -f /etc/pam.d/polkit-1 ]]; then
+  polkit_status=0
+  pam_stack_locked remove_created_polkit_locked || polkit_status=$?
+fi
+if (( polkit_status == 2 )); then
+  echo -e "\e[31mThe polkit override setup created could not be removed.\e[0m" >&2
+  exit 1
+fi
+if (( polkit_status == 1 )); then
+  # Either setup found a file here, or the one it created has since gained
+  # lines of its own (a fingerprint or FIDO2 setup inserts into the same
+  # file). Only our line goes; the file stays for whatever else is in it now,
+  # and the marker goes so a later run cannot claim the file again.
+  strip_face_line /etc/pam.d/polkit-1
+  if sudo test -f "$created_marker"; then sudo rm -f "$created_marker"; fi
+fi
+# The marker was the directory's only file.
+if sudo test -d "$marker_dir"; then sudo rmdir "$marker_dir" 2>/dev/null || true; fi
+if [[ -f /etc/pam.d/omarchy-lock-face ]]; then
+  echo "Removing lock screen face authentication..."
+  pam_stack_remove /etc/pam.d/omarchy-lock-face
+fi
+
+# The daemon deletes the templates when it is running, so its cache goes with
+# them; its command exits non-zero on any answer but deleted or not enrolled
+# (busy, a caller it refused as remote, a store error). When it is stopped,
+# or its delete fails, the files go directly: the template, sealed (.cred)
+# or plaintext on a machine without a TPM (.json), and any blob an enrolment
+# set aside as unreadable, all named for the user under the root-only store.
+# Gesture recordings exist only in development builds and are the daemon's
+# to delete. A run that says "removed" must not leave a face on disk, so a
+# failure here is said out loud and the success line is withheld.
+templates_left=0
+if (( keep_templates )); then
+  echo "Keeping the enrolled templates in /var/lib/faceauth (root-only)."
+else
+  echo "Deleting the enrolled templates..."
+  if ! { systemctl is-active --quiet faceauth.service && sudo faceauth templates delete --user "$target_user" >/dev/null; }; then
+    # No store at all means nothing was ever enrolled here; that is not a failure.
+    if sudo test -d /var/lib/faceauth; then
+      sudo find /var/lib/faceauth -maxdepth 1 \( -path "/var/lib/faceauth/$target_user.cred" -o -path "/var/lib/faceauth/$target_user.json" -o -path "/var/lib/faceauth/$target_user.cred.unreadable-*" \) -type f -delete || templates_left=1
+    fi
+  fi
+  if (( templates_left )); then
+    echo -e "\e[31mThe enrolled templates could not be deleted; they are still under /var/lib/faceauth (root-only).\e[0m" >&2
+  fi
+fi
+
+# The IR capture node's lock went on with setup, so it comes off here. With
+# the rule gone, faceauth gives the node it checks back what udev and logind
+# give a capture node (root's, the video group's, no ACL: the lock's mode had
+# shut the seat user's ACL entry, and uaccess never redoes an entry already
+# there), then add events replay the video nodes, since 50-udev-default.rules
+# sets their group on add alone, and uaccess writes the seat user's access
+# afresh. Doctor then reads the node; a lock it still finds is said, and the
+# removal goes on.
+ir_rule_file=/etc/udev/rules.d/72-faceauth-ir-node.rules
+if sudo test -f "$ir_rule_file"; then
+  if sudo rm -f -- "$ir_rule_file" && sudo udevadm control --reload; then
+    sudo faceauth cam ir-reset >/dev/null || true
+    if sudo udevadm trigger --action=add --subsystem-match=video4linux && sudo udevadm settle --timeout=10; then
+      ir_left=$(sudo faceauth doctor --json 2>/dev/null | jq -r '.[] | select(.id == "camera.ir_capture" and .status == "fail") | .detail' 2>/dev/null) || true
+      [[ -z ${ir_left:-} ]] || echo -e "\e[31mThe infrared capture node is still locked: $ir_left\e[0m" >&2
+    else
+      echo "The infrared capture node's events could not be replayed; replug the camera or reboot to open it." >&2
+    fi
+  else
+    echo "The infrared capture node's lock could not be taken off; delete $ir_rule_file by hand." >&2
+  fi
+fi
+
+# The bar widget went on with setup, so it comes off here; a shell that does
+# not know it (already off, or not running) is not a failure.
+omarchy-plugin-disable omarchy.faceauth.presence >/dev/null 2>&1 || true
+
+echo "Stopping the face authentication service..."
+sudo systemctl disable --now faceauth.service 2>/dev/null || true
+
+echo "Removing the face authentication packages..."
+omarchy-pkg-drop omarchy-faceauth omarchy-faceauth-models
+
+if (( templates_left )); then
+  echo -e "\e[31mFace authentication has been removed, but the enrolled templates remain. Delete them with:\e[0m" >&2
+  echo "  sudo sh -c 'rm -f /var/lib/faceauth/$target_user.cred /var/lib/faceauth/$target_user.json /var/lib/faceauth/$target_user.cred.unreadable-*'" >&2
+  exit 1
+else
+  echo -e "\e[32mFace authentication has been removed.\e[0m"
+fi

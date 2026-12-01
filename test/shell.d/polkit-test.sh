@@ -5,6 +5,7 @@ set -euo pipefail
 source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/base-test.sh"
 
 run_node_test <<'JS'
+const fs = require('fs')
 const polkit = requireFromRoot('shell/plugins/polkit/PolkitModel.js')
 
 assert(polkit.promptLooksFingerprint('Swipe your finger'), 'polkit detects fingerprint prompts')
@@ -120,6 +121,27 @@ auth required pam_unix.so
 `),
   'polkit detects fingerprint even behind a clamshell gate'
 )
+// The polkit line is read out of the setup script, so the agent is tested on
+// what setup writes: the whole polkit-1 it creates when none exists, and the
+// line alone, which it inserts into an existing one.
+const setupScript = fs.readFileSync(path.join(process.env.ROOT, 'bin/omarchy-setup-security-face'), 'utf8')
+const polkitLine = (setupScript.match(/^polkit_face_line='(.*)'$/m) || [])[1]
+assert(polkitLine, 'setup names its polkit line')
+const createdStack = (setupScript.match(/^polkit_stack="([\s\S]*?)"$/m) || [])[1]
+assert(/pam_stack_write \/etc\/pam\.d\/polkit-1 "\$polkit_stack"/.test(setupScript), 'setup writes that stack as polkit-1 when none exists')
+assert(createdStack && createdStack.includes('$polkit_face_line'), 'setup writes a whole polkit-1 around its line when none exists')
+assert(
+  polkit.faceConsentConfiguredFromPamConfig(createdStack.replace('$polkit_face_line', polkitLine)),
+  "the polkit-1 setup creates puts the face window in charge of the request"
+)
+assert(
+  polkit.faceConsentConfiguredFromPamConfig(`${polkitLine}\nauth include system-auth\n`),
+  "the line setup inserts into an existing polkit-1 puts the face window in charge of the request"
+)
+assert(
+  !polkit.faceConsentConfiguredFromPamConfig(`${polkitLine.replace(/ consent$/, '')}\nauth include system-auth\n`),
+  "the same line without consent leaves the agent dialog as it was"
+)
 assert(
   !polkit.fingerprintConfiguredFromPamConfig(`
 account include system-auth
@@ -131,10 +153,10 @@ auth required pam_unix.so
 
 // Auth completion, drive unlock completion, and Escape must drop the
 // exclusive-focus overlay immediately instead of holding it behind a timer.
-const fs = require('fs')
 const vm = require('vm')
 const agentSource = fs.readFileSync(path.join(root, 'shell/plugins/polkit/PolkitAgent.qml'), 'utf8')
 const dialogExpr = agentSource.match(/readonly property bool dialogVisible:\s*([^\n]+)/)[1]
+const faceModeExpr = agentSource.match(/readonly property bool faceMode:\s*([^\n]+)/)[1]
 const labelProgramExpr = agentSource.match(/readonly property string labelProgram:\s*([^\n]+)/)[1]
 const extractFn = (name, required = true) => {
   const m = agentSource.match(new RegExp(`^( *)function ${name}\\([^)]*\\)\\s*\\{([\\s\\S]*?)\\n\\1\\}`, 'm'))
@@ -144,7 +166,7 @@ const extractFn = (name, required = true) => {
   }
   return m[0]
 }
-const activeHandler = agentSource.match(/onIsActiveChanged:\s*\{([\s\S]*?)\n    \}/)[1]
+const activeHandler = agentSource.match(/onIsActiveChanged:\s*\{([\s\S]*?)\n      \}/)[1]
 const succeededBody = agentSource.match(/function onAuthenticationSucceeded\(\)\s*\{([\s\S]*?)\n    \}/)[0]
 const cancelledBody = agentSource.match(/function onAuthenticationRequestCancelled\(\)\s*\{([\s\S]*?)\n    \}/)[0]
 
@@ -152,9 +174,14 @@ const makeScope = () => {
   let cancelled = 0
   const scope = {
     polkitAgent: { isActive: true, flow: { message: '', cancelAuthenticationRequest: () => { cancelled += 1 } } },
+    get agentActive() { return !!scope.polkitAgent && scope.polkitAgent.isActive },
+    faceConfigured: false,
+    faceMode: false,
+    refusing: false,
     closing: false,
     dismissed: false,
     closeTimer: { stop: () => {}, restart: () => {} },
+    errorTimer: { stop: () => {}, restart: () => {} },
     requesterTimeout: { stop: () => {}, restart: () => {} },
     driveDevice: '',
     driveLabel: '',
@@ -202,6 +229,7 @@ const makeScope = () => {
     cancelledBody,
     `function onAgentActiveChanged(isActive) { ${activeHandler} }`,
   ].filter(Boolean).join('\n'), scope)
+  Object.defineProperty(scope, 'faceMode', { get: () => vm.runInContext(`(${faceModeExpr})`, scope) })
   scope.isDialogVisible = () => vm.runInContext(`(${dialogExpr})`, scope)
   scope.getLabelProgram = () => vm.runInContext(`(${labelProgramExpr})`, scope)
   return scope
@@ -289,6 +317,100 @@ const makeScope = () => {
   s.beginFlow()
   assertEqual(s.cancelRevealed, false, 'preempting an active drive prompt with polkit resets cancelRevealed')
 }
+
+const agent = agentSource
+// The retry makes the new agent on a later turn: made in the same handler, it
+// would find the old one still holding Quickshell's one agent slot and never
+// register, so only every other retry would count.
+const retry = agent.match(/id: registerRetry[\s\S]*?onTriggered: \{([\s\S]*?)\n    \}/)
+assert(retry, 'the agent retries its registration')
+assert(/agentLoader\.active = false/.test(retry[1]), 'the retry drops the old agent')
+assert(!/agentLoader\.active = true/.test(retry[1]), 'the retry does not make the new agent in the same handler')
+assert(/Qt\.callLater\(root\.reloadAgent\)/.test(retry[1]), 'the retry makes the new agent on the next turn')
+const reload = agent.match(/function reloadAgent\(\) \{([\s\S]*?)\n  \}/)
+assert(reload && /^\s*agentLoader\.active = true\s*$/.test(reload[1]), 'reloadAgent makes the new agent and does nothing else')
+// A face refusal reaches the agent as a PAM failure; polkit would then ask
+// again forever. The agent must cancel the request instead, and only when
+// no password was submitted from its own dialog.
+const failed = agent.match(/function onAuthenticationFailed\(\) \{([\s\S]*?)\n    \}/)
+assert(failed, 'the agent handles authenticationFailed')
+assert(/if \(root\.faceConfigured && !root\.submitted\)/.test(failed[1]), 'a failure in face mode with nothing submitted is the face refusal')
+assert(/Qt\.callLater\(root\.cancelRequest\)/.test(failed[1]), 'the agent cancels the request, deferred past the flow restart')
+assert(/root\.refusing = true/.test(failed[1]), 'the agent marks the refusal before the cancel lands')
+assert(/dialogVisible: \(agentActive && !dismissed && !faceMode && !refusing\) \|\| driveDevice !== ""/.test(agent), 'the dialog stays hidden while a face refusal is being canceled')
+assert(failed[1].indexOf('return') !== -1 && failed[1].indexOf('return') < failed[1].indexOf('root.triggerFailureFeedback()'), 'no failure feedback is shown for a face refusal')
+// Upstream closes the card the moment a request ends. A face request never
+// showed the card, so when it ends on its own (granted after a nod) the card
+// stays hidden and no password card flashes; and a new flow drops a failure
+// flash left from the request before it.
+{
+  const s = makeScope()
+  s.faceConfigured = true
+  s.submitted = false
+  s.responseRequired = false
+  s.beginFlow()
+  assert(!s.isDialogVisible(), 'a face request keeps the password card hidden while the face window answers')
+  s.polkitAgent.isActive = false
+  s.onAgentActiveChanged(false)
+  assert(!s.isDialogVisible(), 'a face request that ends on its own leaves the card hidden')
+  assertEqual(s.responseRequired, false, 'a face request that ends on its own leaves no password field behind')
+}
+{
+  const s = makeScope()
+  s.errorFlash = true
+  s.beginFlow()
+  assertEqual(s.errorFlash, false, 'a new flow drops the last one\'s failure flash')
+}
+// The daemon labels a request with a context only when it came over a
+// connection from the very process systemd says connected polkit's helper:
+// the agent itself. A child process (the faceauth CLI) would be a different
+// peer, and a description planted by any other process of the user's would
+// match just as well.
+const tell = agent.match(/function tellFaceauth\(\) \{([\s\S]*?)\n  \}/)
+assert(tell, 'the agent tells faceauth about the request')
+assert(/contextSocket\.connected = true/.test(tell[1]), 'the context goes over the agent\'s own socket connection')
+assert(!/consent-context/.test(tell[1]) && !/contextProc/.test(agent), 'the context is not sent through a child process')
+assert(/Socket \{\s*id: contextSocket\s*path: "\/run\/faceauth\/sock"/.test(agent), 'the socket is the daemon\'s')
+assert(/context_action: String\(flow\.actionId/.test(tell[1]) && /context_message: String\(flow\.message/.test(tell[1]), 'the context carries the action and the message')
+assert(/details\["polkit\.caller-pid"\]/.test(tell[1]) && /details\["polkit\.subject-pid"\]/.test(tell[1]), 'the context carries polkitd\'s caller and subject pids when the flow exposes its details')
+assert(/var details = flow\.details \|\| \{\}/.test(tell[1]), 'a Quickshell without request details still sends the context')
+assert(/if \(flow\.details === undefined && !root\.detailsWarned\) \{\s*root\.detailsWarned = true\s*console\.warn\(/.test(tell[1]), 'a Quickshell without request details is warned about once per shell')
+
+// The face daemon matches a polkit request to its context by polkit's
+// cookie, which pam_faceauth asks the agent for through polkit's own helper:
+// the agent says it answers that prompt, answers it with the request's
+// cookie before anything is shown, and treats no other prompt as it.
+// It names the prompt it answers by the text the prompt starts with (a shell
+// that knows another text is never asked this one). The prompt ends with a
+// fresh challenge, and the answer carries it back with the cookie behind a
+// tag, so nothing typed into a prompt shown by mistake is ever taken for
+// one: a password was chosen before its challenge existed.
+const challenge = '0123456789abcdef0123456789abcdef'
+const question = 'faceauth: polkit cookie challenge ' + challenge
+assert(/context_cookie_prompt: PolkitModel\.FACEAUTH_COOKIE_PROMPT/.test(tell[1]), 'the context names the cookie prompt the agent answers')
+assertEqual(polkit.FACEAUTH_COOKIE_PROMPT, 'faceauth: polkit cookie challenge ', 'the prompt starts with the face daemon\'s text')
+assert(polkit.isFaceauthCookiePrompt(question), 'the cookie prompt is recognized')
+assertEqual(polkit.faceauthCookieChallenge(question), challenge, 'its challenge is read off its end')
+assertEqual(polkit.faceauthCookieAnswer(question, '1-ab-2-3'), 'faceauth-cookie ' + challenge + ' 1-ab-2-3', 'the answer is the tag, the challenge and the cookie')
+assertEqual(polkit.faceauthCookieAnswer(question, ''), 'faceauth-cookie ' + challenge + ' ', 'no cookie is the tag and the challenge alone')
+assertEqual(polkit.faceauthCookieAnswer(question, undefined), 'faceauth-cookie ' + challenge + ' ', 'a flow with no cookie answers the tag and the challenge alone')
+// A cookie prompt without a well-formed challenge is still never shown: it is
+// answered with nothing, which the module takes as no answer.
+for (const bad of ['faceauth: polkit cookie challenge ', question + '0', question.slice(0, -1), 'faceauth: polkit cookie challenge ' + challenge.toUpperCase(), question + ' ', question + '\n', question + ' 1-ab-2-3']) {
+  assert(polkit.isFaceauthCookiePrompt(bad), `still the cookie prompt: ${JSON.stringify(bad)}`)
+  assertEqual(polkit.faceauthCookieChallenge(bad), '', `no challenge in ${JSON.stringify(bad)}`)
+  assertEqual(polkit.faceauthCookieAnswer(bad, '1-ab-2-3'), '', `answered with nothing: ${JSON.stringify(bad)}`)
+}
+for (const other of ['Password:', 'faceauth: polkit request cookie', 'faceauth: polkit cookie challenge', ' ' + question, 'Faceauth: polkit cookie challenge ' + challenge, '', undefined]) {
+  assert(!polkit.isFaceauthCookiePrompt(other), `not the cookie prompt: ${JSON.stringify(other)}`)
+}
+const sync = agent.match(/function syncFromFlow\(\) \{([\s\S]*?)\n  \}/)
+assert(sync, 'the agent syncs from its flow')
+const answer = sync[1].indexOf('PolkitModel.isFaceauthCookiePrompt(flow.inputPrompt)')
+assert(answer !== -1, 'the flow sync answers the cookie prompt')
+assert(answer < sync[1].indexOf('currentPrompt ='), 'the cookie prompt is answered before the prompt is shown')
+assert(answer < sync[1].indexOf('responseRequired = !!flow.isResponseRequired'), 'the cookie prompt never switches the dialog to a password field')
+assert(/flow\.submit\(PolkitModel\.faceauthCookieAnswer\(flow\.inputPrompt, root\.faceConfigured \? flow\.cookie : ""\)\)\s*return/.test(sync[1]), 'it answers with the prompt\'s challenge and the request\'s cookie when face is configured, and no cookie otherwise, then stops')
 JS
 
 # requester.py finds the agent a pkexec prompt comes from in OMARCHY_PROC_ROOT:

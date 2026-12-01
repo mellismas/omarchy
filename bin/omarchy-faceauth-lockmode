@@ -1,0 +1,40 @@
+#!/bin/bash
+
+# omarchy:summary=Switch the face walk-away lock between default and secure mode
+# omarchy:hidden=true
+
+# Super+Ctrl+Shift+L: switch the walk-away lock to the other mode through faceauth,
+# refresh the bar widget, and say which mode it is now. The chord belongs to
+# face authentication and does nothing on a machine without it. "Watching"
+# is the daemon's word for the walk-away lock being on for this user with a
+# face enrolled; anything short of that, and the chord is a silent no-op,
+# the same rule that hides the bar widget. A camera that cannot flash its IR
+# light cannot hold the secure mode's promise, and the daemon says so; the
+# chord then stays in default and says why.
+set -euo pipefail
+
+if omarchy-cmd-present faceauth; then
+  now=$(faceauth presence mode 2>/dev/null) || now=""
+  if [[ $now == *'"watching":true'* ]]; then
+    if [[ $now == *'"mode":"secure"'* ]]; then
+      next=default
+    else
+      next=secure
+    fi
+    if [[ $next == "secure" && $now == *'"secure_available":false'* ]]; then
+      omarchy-notification-send -u low "$(omarchy-i18n faceauth.lockSecureUnavailableTitle)" "$(omarchy-i18n faceauth.lockSecureUnavailableBody)"
+    elif refused=$(faceauth presence mode "$next" 2>&1 >/dev/null); then
+      omarchy-shell -q omarchy.faceauth.presence refresh
+      if [[ $next == "secure" ]]; then
+        omarchy-notification-send -u low "$(omarchy-i18n faceauth.lockSecureTitle)" "$(omarchy-i18n faceauth.lockSecureBody)"
+      else
+        omarchy-notification-send -u low "$(omarchy-i18n faceauth.lockDefaultTitle)" "$(omarchy-i18n faceauth.lockDefaultBody)"
+      fi
+    else
+      # The daemon says why it refused (the camera not checked yet, say);
+      # with no reason, the daemon was not there to ask.
+      refused=${refused#presence mode: }
+      omarchy-notification-send -u low "$(omarchy-i18n faceauth.lockTitle)" "${refused:-$(omarchy-i18n faceauth.lockModeFailed)}"
+    fi
+  fi
+fi

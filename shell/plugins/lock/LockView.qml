@@ -14,6 +14,19 @@ Item {
   property size wallpaperDecodeSize: Qt.size(0, 0)
   property bool fingerprintConfigured: false
   property bool fingerprintUnavailable: false
+  // Face authentication: whether it is set up, and what it is doing right now:
+  // "scanning" (an attempt is running), "probing" (panel blank, watching for a
+  // face), "idle" (set up, between attempts) or "".
+  property bool faceConfigured: false
+  property string faceState: ""
+  // A security key unlocks too, while its lane is there: the PAM service
+  // and the face daemon's word that it runs the key.
+  property bool fido2Available: false
+  // The key lane's own dark state (Service.displaysBlank): it asks the key
+  // only while this is false.
+  property bool keyLaneDark: false
+  // faceauth is not running: face and key are hidden, and the view says so.
+  property bool faceauthDown: false
   property bool authenticatingPassword: false
   property string failureMessage: ""
   property int failedAttempts: 0
@@ -33,6 +46,8 @@ Item {
   // Space to keep clear on each side of the field for the fingerprint icon
   // (icon width plus a gap) so the centered dots never run under it.
   readonly property real fingerprintReserve: fingerprintConfigured ? Math.round(fingerprintIcon.implicitWidth + 12) : 0
+  readonly property real faceReserve: faceConfigured ? Math.round(faceIcon.implicitWidth + 12) : 0
+  readonly property real sideReserve: Math.max(fingerprintReserve, faceReserve)
   // Shrink the dots to fit once the password outgrows the field, so every
   // keystroke stays visible — otherwise long passwords clip with no feedback.
   readonly property real passwordDotScale: dotMetrics.advanceWidth > 0
@@ -94,6 +109,15 @@ Item {
   }
   onInputEnabledChanged: {
     if (inputEnabled) Qt.callLater(forcePasswordFocus)
+    pointerGate.reset()
+  }
+
+  // A lock surface that maps under a pointer already resting there gets a
+  // position sample nobody made; waking on it started a face scan at every
+  // lock. Only movement past that first sample counts as a hand on the mouse.
+  PointerMoveGate {
+    id: pointerGate
+    referenceItem: root
   }
 
   // A VT switch, which the NVIDIA driver forces around every suspend, takes the
@@ -150,11 +174,13 @@ Item {
     }
 
     MouseArea {
+      id: wakeArea
       anchors.fill: parent
       hoverEnabled: true
       onClicked: { root.wakeRequested(); root.forcePasswordFocus() }
-      onPositionChanged: root.wakeRequested()
+      onPositionChanged: function(mouse) { if (pointerGate.moved(wakeArea, mouse)) root.wakeRequested() }
     }
+
 
     BorderSurface {
       id: inputField
@@ -187,9 +213,9 @@ Item {
         anchors.topMargin: inputField.borderTop
         // Reserve the fingerprint icon's width on both sides so the centered
         // dots stay symmetric and never slide under the icon as they grow.
-        anchors.rightMargin: inputField.borderRight + 18 + root.fingerprintReserve
+        anchors.rightMargin: inputField.borderRight + 18 + root.sideReserve
         anchors.bottomMargin: inputField.borderBottom
-        anchors.leftMargin: inputField.borderLeft + 18 + root.fingerprintReserve
+        anchors.leftMargin: inputField.borderLeft + 18 + root.sideReserve
         verticalAlignment: TextInput.AlignVCenter
         horizontalAlignment: TextInput.AlignHCenter
         activeFocusOnPress: true
@@ -253,6 +279,32 @@ Item {
         elide: Text.ElideRight
       }
 
+      // Face hint inside the field's left edge when face authentication is set
+      // up. It pulses while a scan runs, dims while the panel is blank and only
+      // the probe watches, and sits steady between attempts.
+      Text {
+        id: faceIcon
+        objectName: "faceIndicator"
+        anchors.left: parent.left
+        anchors.leftMargin: inputField.borderLeft + 18
+        anchors.verticalCenter: parent.verticalCenter
+        visible: root.faceConfigured
+        text: "󰙃"
+        color: root.faceState === "scanning" ? Commons.Color.lock.borderActive : Commons.Color.lock.placeholder
+        opacity: root.faceState === "probing" ? 0.45 : 1.0
+        font.family: Style.font.family
+        font.pixelSize: Math.round(root.fieldFontSize * 1.1)
+        horizontalAlignment: Text.AlignHCenter
+        verticalAlignment: Text.AlignVCenter
+
+        SequentialAnimation on opacity {
+          running: root.faceState === "scanning" && !Style.reduceMotion
+          loops: Animation.Infinite
+          NumberAnimation { to: 0.35; duration: Style.duration(500); easing.type: Easing.InOutSine }
+          NumberAnimation { to: 1.0; duration: Style.duration(500); easing.type: Easing.InOutSine }
+        }
+      }
+
       // Fingerprint hint pinned inside the field's right edge when a sensor is
       // enrolled, so the user knows they can touch to unlock instead of typing.
       // Matches hyprlock, which draws its fingerprint icon in the same spot.
@@ -279,6 +331,7 @@ Item {
     // is not intuitive that it signals a broken reader — so the words carry the
     // explanation and the icon only reinforces it.
     Text {
+      id: fingerprintUnavailableNotice
       objectName: "fingerprintUnavailableNotice"
       textFormat: Text.PlainText
       anchors.top: inputField.bottom
@@ -290,6 +343,43 @@ Item {
       font.family: Style.font.family
       font.pixelSize: Style.font.heading
       font.italic: true
+      horizontalAlignment: Text.AlignHCenter
+    }
+
+    // A word under the field, beside the other ways in: the key has no spot
+    // of its own inside the field, where the face and fingerprint icons sit.
+    Text {
+      objectName: "fido2Hint"
+      textFormat: Text.PlainText
+      anchors.top: fingerprintUnavailableNotice.visible ? fingerprintUnavailableNotice.bottom : inputField.bottom
+      anchors.topMargin: 18
+      anchors.horizontalCenter: inputField.horizontalCenter
+      // Only while the lane can be asking: it asks the key only while the
+      // lock's displays are lit, by the lane's own reckoning, never one
+      // screen's DPMS poll (round 19, Opus 19 F2 and 19b G2).
+      visible: root.fido2Available && !root.keyLaneDark
+      text: Commons.I18n.t("lock.keyTouch")
+      color: Commons.Color.lock.placeholder
+      font.family: Style.font.family
+      font.pixelSize: Style.font.heading
+      horizontalAlignment: Text.AlignHCenter
+    }
+
+    // In place of the face icon and the key's hint while faceauth is not
+    // running, so the user is not left waiting on either.
+    Text {
+      objectName: "faceauthDownNotice"
+      textFormat: Text.PlainText
+      anchors.top: fingerprintUnavailableNotice.visible ? fingerprintUnavailableNotice.bottom : inputField.bottom
+      anchors.topMargin: 18
+      anchors.horizontalCenter: inputField.horizontalCenter
+      width: Math.min(implicitWidth, root.width - 32)
+      wrapMode: Text.WordWrap
+      visible: root.faceauthDown
+      text: Commons.I18n.t("lock.faceauthDown")
+      color: Commons.Color.lock.placeholder
+      font.family: Style.font.family
+      font.pixelSize: Style.font.heading
       horizontalAlignment: Text.AlignHCenter
     }
   }

@@ -17,6 +17,21 @@ function fingerprintConfiguredFromPamConfig(raw) {
   return false
 }
 
+function faceConsentConfiguredFromPamConfig(raw) {
+  // With pam_faceauth in consent mode, the face daemon opens its own consent
+  // window (omarchy.faceauth) as soon as polkit starts the PAM conversation.
+  // The agent dialog would sit on top of it with exclusive keyboard focus, so
+  // it stays hidden until PAM actually asks for a password.
+  var lines = String(raw || "").split("\n")
+  for (var i = 0; i < lines.length; i++) {
+    var line = lines[i].replace(/^\s+|\s+$/g, "")
+    if (!line || line.charAt(0) === "#") continue
+    if (!line.match(/^auth\s+/)) continue
+    if (line.indexOf("pam_faceauth.so") !== -1 && line.match(/(^|\s)consent(\s|$)/)) return true
+  }
+  return false
+}
+
 // pkexec's prompt, with its command line between a backtick and a quote. The
 // line can hold quotes of its own, so it runs to the last one before " as".
 var pkexecPrompt = /^Authentication is (?:needed|required) to run [`']([\s\S]+)[`'] as (?:the super user|user )/i
@@ -99,14 +114,50 @@ function authorizationLabel(message, tr, agentName) {
   return clean
 }
 
+// How the question pam_faceauth puts to this agent through polkit's own
+// helper, for the cookie of the request the helper serves, starts; the face
+// daemon matches the request to its context by that cookie alone. Exactly
+// this text, then a fresh challenge for that one question.
+var FACEAUTH_COOKIE_PROMPT = "faceauth: polkit cookie challenge "
+
+function isFaceauthCookiePrompt(prompt) {
+  return typeof prompt === "string" && prompt.indexOf(FACEAUTH_COOKIE_PROMPT) === 0
+}
+
+// The question's challenge: 32 lowercase hex characters after its start,
+// or "" for a question without one.
+function faceauthCookieChallenge(prompt) {
+  if (!isFaceauthCookiePrompt(prompt)) return ""
+  var challenge = prompt.slice(FACEAUTH_COOKIE_PROMPT.length)
+  return /^[0-9a-f]{32}$/.test(challenge) ? challenge : ""
+}
+
+// The answer to that question: this tag, the question's challenge and the
+// cookie, which the module requires, so nothing typed into a prompt shown by
+// mistake is ever taken for a cookie. Nothing after the challenge when there
+// is no cookie, and nothing at all, which the module takes as no answer, for
+// a question without a challenge.
+var FACEAUTH_COOKIE_TAG = "faceauth-cookie "
+
+function faceauthCookieAnswer(prompt, cookie) {
+  var challenge = faceauthCookieChallenge(prompt)
+  if (!challenge) return ""
+  return FACEAUTH_COOKIE_TAG + challenge + " " + String(cookie || "")
+}
+
 if (typeof module !== "undefined") {
   module.exports = {
     promptLooksFingerprint: promptLooksFingerprint,
     fingerprintConfiguredFromPamConfig: fingerprintConfiguredFromPamConfig,
+    faceConsentConfiguredFromPamConfig: faceConsentConfiguredFromPamConfig,
     singleLine: singleLine,
     authorizationLabel: authorizationLabel,
     promptProgram: promptProgram,
     expectedLabel: expectedLabel,
-    parseRequester: parseRequester
+    parseRequester: parseRequester,
+    isFaceauthCookiePrompt: isFaceauthCookiePrompt,
+    faceauthCookieChallenge: faceauthCookieChallenge,
+    faceauthCookieAnswer: faceauthCookieAnswer,
+    FACEAUTH_COOKIE_PROMPT: FACEAUTH_COOKIE_PROMPT
   }
 }
