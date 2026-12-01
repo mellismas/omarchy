@@ -676,4 +676,3 @@ grep -q "takes the key through face authentication, which is not set up" "$test_
 [[ $(head -n 1 "$pamd/sudo") == "$u2f_sudo" ]] && (( $(grep -c pam_u2f "$pamd/sudo") == 1 )) && ! grep -q pam_faceauth "$pamd/sudo" || fail "stock Omarchy without face keeps its own pam_u2f line" "$(cat "$pamd/sudo")"
 grep -Fxq $'sudo\trm\t-f\t--\t'"$pamd/omarchy-lock-fido2" "$calls" || fail "the lane is removed under the lock" "$(cat "$calls")"
 pass "with face set up the lock screen takes the key through the daemon's key-unlock lane, never pam_u2f; a pam_u2f line it cannot take over stops setup; no face means no lane"
-
