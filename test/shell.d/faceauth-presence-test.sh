@@ -29,6 +29,20 @@ const onExit = qml.match(/onExited: function\(exitCode\) \{([\s\S]*?)\n    \}/)
 assert(onExit && /if \(wasSwitch\) root\.refresh\(\)\s*else root\.watching = false/.test(onExit[1]), 'a refused switch reads the state afresh; only a failed read hides the widget')
 assert(!/pkexec|floating-terminal|"sudo"/.test(qml), 'no privilege and no terminal are involved')
 
+// The bar sets itself on a widget after making it and clears it before
+// tearing it down, so every binding that reads the bar holds with no bar.
+const barReads = qml.split('\n').map(l => l.match(/^\s*[\w.]+:\s*(.*(?:\broot\.|(?<![\w.]))bar\.\w[\s\S]*)$/)).filter(Boolean).map(m => m[1])
+assert(barReads.length > 0, 'the widget takes its colors and font from the bar')
+for (const expr of barReads) {
+  let threw = null
+  try {
+    new Function('root', 'bar', 'Qt', 'Color', 'Style', 'return (' + expr + ')')({ bar: null }, null, { darker: c => c }, { foreground: '#ffffff' }, { font: { family: 'sans' } })
+  } catch (e) {
+    threw = e.message
+  }
+  assert(threw === null, 'with no bar, ' + expr + ' still holds', threw)
+}
+
 // The poll is slow: every one is a daemon connection, and thirty seconds of
 // them during a long enrollment once used up the daemon's connection slots.
 // The chord's script refreshes the widget over IPC after a switch, so the

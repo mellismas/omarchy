@@ -178,8 +178,8 @@ BarWidget {
       Text {
         textFormat: Text.PlainText
         text: I18n.t("facePresence.title")
-        color: Qt.darker(root.bar.foreground, 1.3)
-        font.family: root.bar.fontFamily
+        color: Qt.darker(root.bar ? root.bar.foreground : Color.foreground, 1.3)
+        font.family: root.bar ? root.bar.fontFamily : Style.font.family
         font.pixelSize: Style.font.caption
         width: parent.width
       }
@@ -199,7 +199,7 @@ BarWidget {
             width: parent.width
             leftAlign: true
             text: parent.modelData.label
-            foreground: root.bar.foreground
+            foreground: root.bar ? root.bar.foreground : Color.foreground
             fontSize: Style.font.bodySmall
             selected: parent.modelData.value === root.mode
             enabled: parent.modelData.value !== "secure" || root.secureAvailable
@@ -211,8 +211,8 @@ BarWidget {
           Text {
             textFormat: Text.PlainText
             text: parent.modelData.value !== "secure" || root.secureAvailable ? parent.modelData.hint : root.secureUnavailableHint
-            color: Qt.darker(root.bar.foreground, 1.4)
-            font.family: root.bar.fontFamily
+            color: Qt.darker(root.bar ? root.bar.foreground : Color.foreground, 1.4)
+            font.family: root.bar ? root.bar.fontFamily : Style.font.family
             font.pixelSize: Style.font.caption
             wrapMode: Text.WordWrap
             width: parent.width - Style.spacing.controlPaddingX * 2
