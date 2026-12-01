@@ -156,6 +156,7 @@ auth required pam_unix.so
 const vm = require('vm')
 const agentSource = fs.readFileSync(path.join(root, 'shell/plugins/polkit/PolkitAgent.qml'), 'utf8')
 const dialogExpr = agentSource.match(/readonly property bool dialogVisible:\s*([^\n]+)/)[1]
+const faceModeExpr = agentSource.match(/readonly property bool faceMode:\s*([^\n]+)/)[1]
 const labelProgramExpr = agentSource.match(/readonly property string labelProgram:\s*([^\n]+)/)[1]
 const extractFn = (name, required = true) => {
   const m = agentSource.match(new RegExp(`^( *)function ${name}\\([^)]*\\)\\s*\\{([\\s\\S]*?)\\n\\1\\}`, 'm'))
@@ -180,6 +181,7 @@ const makeScope = () => {
     closing: false,
     dismissed: false,
     closeTimer: { stop: () => {}, restart: () => {} },
+    errorTimer: { stop: () => {}, restart: () => {} },
     requesterTimeout: { stop: () => {}, restart: () => {} },
     driveDevice: '',
     driveLabel: '',
@@ -227,6 +229,7 @@ const makeScope = () => {
     cancelledBody,
     `function onAgentActiveChanged(isActive) { ${activeHandler} }`,
   ].filter(Boolean).join('\n'), scope)
+  Object.defineProperty(scope, 'faceMode', { get: () => vm.runInContext(`(${faceModeExpr})`, scope) })
   scope.isDialogVisible = () => vm.runInContext(`(${dialogExpr})`, scope)
   scope.getLabelProgram = () => vm.runInContext(`(${labelProgramExpr})`, scope)
   return scope
@@ -336,6 +339,28 @@ assert(/Qt\.callLater\(root\.cancelRequest\)/.test(failed[1]), 'the agent cancel
 assert(/root\.refusing = true/.test(failed[1]), 'the agent marks the refusal before the cancel lands')
 assert(/dialogVisible: \(agentActive && !dismissed && !faceMode && !refusing\) \|\| driveDevice !== ""/.test(agent), 'the dialog stays hidden while a face refusal is being canceled')
 assert(failed[1].indexOf('return') !== -1 && failed[1].indexOf('return') < failed[1].indexOf('root.triggerFailureFeedback()'), 'no failure feedback is shown for a face refusal')
+// Upstream closes the card the moment a request ends. A face request never
+// showed the card, so when it ends on its own (granted after a nod) the card
+// stays hidden and no password card flashes; and a new flow drops a failure
+// flash left from the request before it.
+{
+  const s = makeScope()
+  s.faceConfigured = true
+  s.submitted = false
+  s.responseRequired = false
+  s.beginFlow()
+  assert(!s.isDialogVisible(), 'a face request keeps the password card hidden while the face window answers')
+  s.polkitAgent.isActive = false
+  s.onAgentActiveChanged(false)
+  assert(!s.isDialogVisible(), 'a face request that ends on its own leaves the card hidden')
+  assertEqual(s.responseRequired, false, 'a face request that ends on its own leaves no password field behind')
+}
+{
+  const s = makeScope()
+  s.errorFlash = true
+  s.beginFlow()
+  assertEqual(s.errorFlash, false, 'a new flow drops the last one\'s failure flash')
+}
 // The daemon labels a request with a context only when it came over a
 // connection from the very process systemd says connected polkit's helper:
 // the agent itself. A child process (the faceauth CLI) would be a different

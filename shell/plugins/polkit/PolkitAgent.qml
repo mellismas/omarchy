@@ -286,6 +286,9 @@ Item {
     dismissed = false
     refusing = false
     submitted = false
+    // A failure still flashing from the request before is not this one's.
+    errorTimer.stop()
+    errorFlash = false
     hideCancel()
     passwordInput.text = ""
     refreshLidState()
