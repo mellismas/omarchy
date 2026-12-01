@@ -425,7 +425,9 @@ Item {
     onExited: {
       if (forSerial === root.requestSerial) {
         requesterTimeout.stop()
-        if (root.dialogVisible) root.currentAgent = PolkitModel.parseRequester(requesterOut.text)
+        // Kept while the request stands, even with the card hidden for the
+        // face window, so a fall back to the password still names the agent.
+        if (root.agentActive && !root.dismissed) root.currentAgent = PolkitModel.parseRequester(requesterOut.text)
         root.requesterPending = false
       } else if (root.requesterPending) {
         Qt.callLater(root.lookUpRequester)

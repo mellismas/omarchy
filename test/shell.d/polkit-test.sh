@@ -427,6 +427,21 @@ for (const queued of [[], [{ device: '/dev/sdb1', label: 'Backup' }]]) {
   s.laptopClosed = true
   assert(s.faceMode && !s.isDialogVisible(), 'with the lid shut the reader is skipped and face has the request at once')
 }
+// A coding agent's pkexec on a machine with face set up: the lookup ends
+// while the face window has the request and the card is hidden. The agent
+// it names is kept for the card a fall back to the password shows.
+{
+  const s = makeScope()
+  Object.assign(s, { faceConfigured: true, submitted: false, responseRequired: false })
+  s.beginFlow()
+  const exited = agentSource.match(/id: requesterProc[\s\S]*?onExited: \{([\s\S]*?)\n    \}/)[1]
+  s.requesterProc = { forSerial: s.requestSerial }
+  s.requesterOut = { text: 'codex\tCodex\t1\n' }
+  s.currentAgent = null
+  s.requesterPending = true
+  vm.runInContext(`with (requesterProc) { ${exited} }`, s)
+  assert(!s.isDialogVisible() && s.currentAgent && s.currentAgent.name === 'Codex' && !s.requesterPending, 'an agent found while the face window has the request is kept', JSON.stringify(s.currentAgent))
+}
 {
   const s = makeScope()
   s.errorFlash = true
