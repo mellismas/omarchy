@@ -157,6 +157,8 @@ const vm = require('vm')
 const agentSource = fs.readFileSync(path.join(root, 'shell/plugins/polkit/PolkitAgent.qml'), 'utf8')
 const dialogExpr = agentSource.match(/readonly property bool dialogVisible:\s*([^\n]+)/)[1]
 const faceModeExpr = agentSource.match(/readonly property bool faceMode:\s*([^\n]+)/)[1]
+const fingerprintPendingExpr = (agentSource.match(/readonly property bool fingerprintPending:\s*([^\n]+)/) || [])[1] || 'false'
+const fingerprintModeExpr = agentSource.match(/readonly property bool fingerprintMode:\s*([^\n]+)/)[1]
 const labelProgramExpr = agentSource.match(/readonly property string labelProgram:\s*([^\n]+)/)[1]
 const extractFn = (name, required = true) => {
   const m = agentSource.match(new RegExp(`^( *)function ${name}\\([^)]*\\)\\s*\\{([\\s\\S]*?)\\n\\1\\}`, 'm'))
@@ -176,6 +178,9 @@ const makeScope = () => {
     polkitAgent: { isActive: true, flow: { message: '', cancelAuthenticationRequest: () => { cancelled += 1 } } },
     get agentActive() { return !!scope.polkitAgent && scope.polkitAgent.isActive },
     faceConfigured: false,
+    fingerprintConfigured: false,
+    laptopClosed: false,
+    faceAsked: false,
     faceMode: false,
     refusing: false,
     closing: false,
@@ -232,7 +237,10 @@ const makeScope = () => {
     cancelledBody,
     `function onAgentActiveChanged(isActive) { ${activeHandler} }`,
   ].filter(Boolean).join('\n'), scope)
+  Object.defineProperty(scope, 'fingerprintPending', { get: () => vm.runInContext(`(${fingerprintPendingExpr})`, scope) })
   Object.defineProperty(scope, 'faceMode', { get: () => vm.runInContext(`(${faceModeExpr})`, scope) })
+  Object.defineProperty(scope, 'dialogVisible', { get: () => vm.runInContext(`(${dialogExpr})`, scope) })
+  Object.defineProperty(scope, 'fingerprintMode', { get: () => vm.runInContext(`(${fingerprintModeExpr})`, scope) })
   scope.isDialogVisible = () => vm.runInContext(`(${dialogExpr})`, scope)
   scope.getLabelProgram = () => vm.runInContext(`(${labelProgramExpr})`, scope)
   return scope
@@ -396,6 +404,28 @@ for (const queued of [[], [{ device: '/dev/sdb1', label: 'Backup' }]]) {
   s.onAgentActiveChanged(false)
   if (queued.length) assertEqual(s.driveDevice, '/dev/sdb1', 'the request ending after it leaves the drive asking')
   else assert(!s.isDialogVisible(), 'a face request that ends on its own leaves the card hidden')
+}
+// With both fingerprint and face in the stack, PAM waits on the reader
+// first: the reader's prompt shows until pam_faceauth asks its cookie
+// question, then the face window has the request and the card hides. A
+// failed password starts the stack over, the reader first.
+{
+  const s = makeScope()
+  Object.assign(s, { faceConfigured: true, fingerprintConfigured: true, submitted: false, responseRequired: false })
+  s.beginFlow()
+  assert(s.isDialogVisible() && s.fingerprintMode, 'the reader\'s prompt shows while PAM waits on the fingerprint', JSON.stringify({ visible: s.isDialogVisible(), faceMode: s.faceMode }))
+  let answered = ''
+  s.polkitAgent.flow = { message: '', isResponseRequired: true, inputPrompt: 'faceauth: polkit cookie challenge ' + '0123456789abcdef'.repeat(2), cookie: 'c-1', submit: t => { answered = t }, cancelAuthenticationRequest: () => {} }
+  s.syncFromFlow()
+  assert(answered !== '' && s.faceMode && !s.isDialogVisible(), 'the face step\'s cookie question hands the request to the face window')
+  s.polkitAgent.flow = { message: '', isResponseRequired: false }
+  s.submitted = true
+  s.onAuthenticationFailed()
+  s.submitted = false
+  s.errorFlash = false
+  assert(s.fingerprintMode && s.isDialogVisible(), 'a failed password starts over at the reader')
+  s.laptopClosed = true
+  assert(s.faceMode && !s.isDialogVisible(), 'with the lid shut the reader is skipped and face has the request at once')
 }
 {
   const s = makeScope()

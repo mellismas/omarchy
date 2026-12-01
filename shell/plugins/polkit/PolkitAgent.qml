@@ -69,7 +69,12 @@ Item {
   // Drives waiting their turn, as { device, label }: one card at a time.
   property var driveQueue: []
 
-  readonly property bool faceMode: faceConfigured && agentActive && !responseRequired && !submitted && !errorFlash
+  // The stack runs fingerprint before face, so with a reader in reach PAM
+  // waits on it first, and the face step has begun only once pam_faceauth
+  // asks its cookie question. Until then the reader's prompt is the one shown.
+  property bool faceAsked: false
+  readonly property bool fingerprintPending: fingerprintConfigured && !laptopClosed && !faceAsked
+  readonly property bool faceMode: faceConfigured && agentActive && !fingerprintPending && !responseRequired && !submitted && !errorFlash
   // Set when a face refusal is being turned into a cancel: polkit asks for a
   // password in the instant before the cancel lands, and the dialog must not
   // flash for that.
@@ -164,6 +169,7 @@ Item {
     // when it carries no challenge; with face not configured the agent
     // never said it answers, so no cookie is given.
     if (flow.isResponseRequired && PolkitModel.isFaceauthCookiePrompt(flow.inputPrompt)) {
+      faceAsked = root.faceConfigured
       flow.submit(PolkitModel.faceauthCookieAnswer(flow.inputPrompt, root.faceConfigured ? flow.cookie : ""))
       return
     }
@@ -285,6 +291,7 @@ Item {
     // A new request starts fresh even if the previous flow is still tearing down.
     dismissed = false
     refusing = false
+    faceAsked = false
     submitted = false
     // A failure still flashing from the request before is not this one's.
     errorTimer.stop()
@@ -543,6 +550,8 @@ Item {
         Qt.callLater(function() { root.cancelRefusal(refused) })
         return
       }
+      // PAM starts the stack over, the reader first.
+      root.faceAsked = false
       root.syncFromFlow()
       root.triggerFailureFeedback()
     }
