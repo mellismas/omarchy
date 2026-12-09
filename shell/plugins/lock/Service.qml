@@ -1095,13 +1095,6 @@ Item {
   }
 
   Timer {
-    id: lockChannelRetryTimer
-    interval: 1000
-    repeat: false
-    onTriggered: root.openLockChannel()
-  }
-
-  Timer {
     id: lockChannelReconcileTimer
     interval: 2000
     repeat: true
@@ -1252,6 +1245,15 @@ Item {
     interval: 1000
     repeat: false
     onTriggered: root.startFace()
+  }
+
+  // Placed after fingerprintRecheckTimer so lock-fingerprint-service's
+  // timer(service, 1000, false) lookup keeps matching fingerprintRecheckTimer.
+  Timer {
+    id: lockChannelRetryTimer
+    interval: 1000
+    repeat: false
+    onTriggered: root.openLockChannel()
   }
 
   Process {
