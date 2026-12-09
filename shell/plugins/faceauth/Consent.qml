@@ -144,6 +144,7 @@ FaceAuthOverlay {
     if (root.pending) root.answer(["--dismiss"], "")
     root.opened = false
     passwordField.text = ""
+    keyPinField.text = ""
     // A closed card is over, whoever closed it: Dismiss or Escape (whose no
     // above already carries the token), or the daemon's hide after a head
     // shake or a requester gone. Holding its token as pending would turn
@@ -166,6 +167,7 @@ FaceAuthOverlay {
     root.state = ""
     root.token = ""
     passwordField.text = ""
+    keyPinField.text = ""
   }
 
   // After a nod window passed unanswered the daemon disarms the nods until

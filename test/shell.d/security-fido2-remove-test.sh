@@ -255,3 +255,39 @@ invoke_remove
 [[ $(cat "$pamd/polkit-1") == $'#%PAM-1.0\n'"$face_polkit"$'\nauth       include      system-auth' ]] ||
   fail "and polkit's" "$(cat "$pamd/polkit-1")"
 pass "removal takes the face daemon's key-fallback lines too"
+
+# --active reports FIDO2 active only for an uncommented pam_u2f or
+# pam_faceauth key-fallback directive, never for commented-out lines or
+# inline comments, and remains inactive after --disable even when a
+# commented pam_u2f line stays in /etc/pam.d/sudo.
+invoke_active() {
+  OMARCHY_PATH="$omarchy_tree" bash "$remove_copy" --active
+}
+
+printf '%s\n%s\n# pam_u2f.so was here\nauth include system-auth\n' "$face_sudo" "$fb" >"$pamd/sudo"
+invoke_active || fail "--active succeeds when an active key-fallback line is present"
+invoke_remove
+! invoke_active || fail "--active fails after --disable even with a commented pam_u2f line"
+
+printf 'auth    sufficient pam_u2f.so cue authfile=/etc/fido2/fido2\nauth include system-auth\n' >"$pamd/sudo"
+invoke_active || fail "--active succeeds when an active pam_u2f line is present"
+
+printf '%s\n# %s\nauth include system-auth\n' "$face_sudo" "$fb" >"$pamd/sudo"
+! invoke_active || fail "--active fails when key-fallback is commented out"
+
+printf '%s # key-fallback disabled\nauth include system-auth\n' "$face_sudo" >"$pamd/sudo"
+! invoke_active || fail "--active fails when key-fallback appears only in an inline comment"
+
+printf '%s\nauth include system-auth\n' "$face_sudo" >"$pamd/sudo"
+! invoke_active || fail "--active fails when only face consent is configured"
+
+# --active also works when OMARCHY_PATH is unset (e.g., direct invocation).
+mkdir -p "$omarchy_tree/bin"
+cp "$remove_copy" "$omarchy_tree/bin/omarchy-security-fido2"
+printf '%s\n%s\nauth include system-auth\n' "$face_sudo" "$fb" >"$pamd/sudo"
+env -u OMARCHY_PATH bash "$omarchy_tree/bin/omarchy-security-fido2" --active ||
+  fail "--active succeeds with OMARCHY_PATH unset when key-fallback is active"
+printf '%s\nauth include system-auth\n' "$face_sudo" >"$pamd/sudo"
+! env -u OMARCHY_PATH bash "$omarchy_tree/bin/omarchy-security-fido2" --active ||
+  fail "--active fails with OMARCHY_PATH unset when FIDO2 is inactive"
+pass "--active checks only active pam_u2f and key-fallback directives"

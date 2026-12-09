@@ -38,7 +38,7 @@ The lock screen (`Super + Ctrl + L`) then opens when you look at the camera. `su
 
 Your password always works, and every face failure falls back to it. A `sudo` typed over SSH never reaches the camera and asks for your password. Any program in your desktop session, even one started from an SSH login, can raise the window or imitate it, so approve only a request you just made. Face matching hasn't been measured against look-alikes, and a close relative may pass.
 
-_Setup > Security > Face_ also holds _Add Look_ (`omarchy setup security face --add`) for glasses or different light, _Tune Gestures_, _Walk-Away Lock_, and _Status_.
+_Setup > Security > Face_ also holds _Add Look_ (`omarchy setup security face --add`) for glasses or different light, _Tune Gestures_, _Walk-Away Lock_, _Status_, and _Report a Bug_.
 
 Once you pick _Walk-Away Lock > Enable_, the screen locks when nobody has been in front of it for the away time. In default mode anyone looking at the screen keeps it open; in secure mode only your face does, and the first look at anyone else locks. Under _Walk-Away Lock_, _Away Time_ sets each mode's away time and _Obscured Face_ how long a covered or turned-away face keeps it open. Switch modes from its icon in the [top bar](09-the-top-bar.md) or with `Super + Ctrl + Shift + L`; the switch lasts until the face service restarts.
 

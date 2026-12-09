@@ -359,7 +359,7 @@ account    include                     system-local-login'
 pam_stack_key_lane_locked() {
   local lane=$1 face=$2 sudo_stack=$3 polkit_stack=$4
   if [[ -f $face && -f $sudo_stack ]] &&
-    grep -qE '^[^#]*pam_faceauth\.so.*[[:space:]]key-fallback([[:space:]]|$)' "$sudo_stack" &&
+    awk "$pam_stack_awk_lib"' is_fb($0) { found = 1; exit 0 } END { exit(found ? 0 : 1) }' "$sudo_stack" &&
     ! grep -qE '^[^#]*pam_u2f\.so' "$sudo_stack" &&
     ! { [[ -f $polkit_stack ]] && grep -qE '^[^#]*pam_u2f\.so' "$polkit_stack"; }; then
     [[ -f $lane && ! -L $lane && $(<"$lane") == "$pam_stack_key_lane_stack" ]] && return 1
@@ -394,4 +394,15 @@ pam_stack_u2f_extras() {
       print o
     }
   ' "$1"
+}
+
+# Exit 0 when FILE has an active pam_u2f or pam_faceauth key-fallback line,
+# ignoring full-line and inline comments.
+pam_stack_has_fido2() {
+  local file=$1
+  [[ -f $file ]] || return 1
+  awk "$pam_stack_awk_lib"'
+    on($0, "pam_u2f") || is_fb($0) { found = 1; exit 0 }
+    END { exit(found ? 0 : 1) }
+  ' "$file"
 }

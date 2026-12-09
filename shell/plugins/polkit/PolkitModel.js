@@ -9,8 +9,8 @@ function fingerprintConfiguredFromPamConfig(raw) {
   // legitimately precede it to skip fingerprint while the lid is closed.
   var lines = String(raw || "").split("\n")
   for (var i = 0; i < lines.length; i++) {
-    var line = lines[i].replace(/^\s+|\s+$/g, "")
-    if (!line || line.charAt(0) === "#") continue
+    var line = lines[i].replace(/#.*$/, "").replace(/^\s+|\s+$/g, "")
+    if (!line) continue
     if (!line.match(/^auth\s+/)) continue
     if (line.indexOf("pam_fprintd.so") !== -1) return true
   }
@@ -24,8 +24,8 @@ function faceConsentConfiguredFromPamConfig(raw) {
   // it stays hidden until PAM actually asks for a password.
   var lines = String(raw || "").split("\n")
   for (var i = 0; i < lines.length; i++) {
-    var line = lines[i].replace(/^\s+|\s+$/g, "")
-    if (!line || line.charAt(0) === "#") continue
+    var line = lines[i].replace(/#.*$/, "").replace(/^\s+|\s+$/g, "")
+    if (!line) continue
     if (!line.match(/^auth\s+/)) continue
     if (line.indexOf("pam_faceauth.so") !== -1 && line.match(/(^|\s)consent(\s|$)/)) return true
   }

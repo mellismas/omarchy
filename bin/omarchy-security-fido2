@@ -7,7 +7,7 @@
 set -e
 set -o pipefail
 
-source "$OMARCHY_PATH/install/helpers/pam-stack.sh"
+source "${OMARCHY_PATH:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)}/install/helpers/pam-stack.sh"
 
 authdir=/etc/fido2
 authfile=/etc/fido2/fido2
@@ -33,7 +33,7 @@ check_fido2_hardware() {
 write_u2f_line() {
   local file=$1 name=$2
   pam_stack_needed "$file" fido2 "" || return 0
-  if grep -qE '^[^#]*pam_faceauth\.so.*[[:space:]]consent([[:space:]]|$)' "$file"; then
+  if grep -qE '^[^#]*pam_faceauth\.so[^#]*[[:space:]]consent([[:space:]]|#|$)' "$file"; then
     echo "Configuring $name to take the key through face authentication..."
   elif grep -qE '^[^#]*pam_u2f\.so' "$file"; then
     echo "Moving the FIDO2 line in $name into place..."
@@ -99,7 +99,7 @@ check_key_lines() {
   local file problems
   for file in /etc/pam.d/sudo /etc/pam.d/polkit-1; do
     [[ -f $file ]] || continue
-    grep -qE '^[^#]*pam_faceauth\.so.*[[:space:]]consent([[:space:]]|$)' "$file" || continue
+    grep -qE '^[^#]*pam_faceauth\.so[^#]*[[:space:]]consent([[:space:]]|#|$)' "$file" || continue
     if problems=$(pam_stack_key_problem "$file"); then
       echo -e "\e[31m${file##*/} has a FIDO2 line face authentication cannot take over:\e[0m" >&2
       printf '  %s\n' "$problems" >&2
@@ -294,7 +294,7 @@ case "${1:-}" in
 --active)
   # With face set up, sudo's key line is the face service's key-fallback
   # line rather than pam_u2f's (install/helpers/pam-stack.sh).
-  grep -qE 'pam_u2f\.so|pam_faceauth\.so.*[[:space:]]key-fallback([[:space:]]|$)' /etc/pam.d/sudo
+  pam_stack_has_fido2 /etc/pam.d/sudo
   ;;
 --disable) remove_fido2 ;;
 "") setup_fido2 ;;
