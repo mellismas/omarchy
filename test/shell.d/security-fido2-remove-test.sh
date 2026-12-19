@@ -291,3 +291,16 @@ printf '%s\nauth include system-auth\n' "$face_sudo" >"$pamd/sudo"
 ! env -u OMARCHY_PATH bash "$omarchy_tree/bin/omarchy-security-fido2" --active ||
   fail "--active fails with OMARCHY_PATH unset when FIDO2 is inactive"
 pass "--active checks only active pam_u2f and key-fallback directives"
+
+# Regression (SX-1): --active and --disable match only the PAM module field,
+# never a module name inside another module's argument, path, or suffix.
+for unrelated in \
+  'auth required pam_exec.so quiet /opt/checks/pam_u2f.so' \
+  'auth required otherpam_u2f.so' \
+  'auth required /opt/other/pam_u2f.so'; do
+  printf '%s\nauth include system-auth\n' "$unrelated" >"$pamd/sudo"
+  ! invoke_active || fail "--active ignores unrelated PAM line: $unrelated"
+  invoke_remove
+  grep -qxF "$unrelated" "$pamd/sudo" || fail "--disable preserves unrelated PAM line: $unrelated" "$(cat "$pamd/sudo")"
+done
+pass "--active and --disable match only the PAM module field"

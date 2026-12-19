@@ -1368,3 +1368,47 @@ pass "the lister lists nothing for an IR sensor the daemon cannot drive"
 seed_sysfs
 OMARCHY_V4L_SYSFS_PATH="$fake_sysfs/missing" bash "$lister_list" && fail "the lister exits 1 with no sysfs tree"
 pass "the lister exits 1 with no sysfs tree at all"
+
+# Regression (SX-2): non-regular files (FIFOs or symlinks to FIFOs) fail or
+# skip promptly instead of hanging readers in camera listing and pam-stack.sh.
+seed_sysfs video0="wrong" v4l-subdev0="ov7251 1-0060"
+mkfifo "$fake_sysfs/name.fifo"
+mkdir -p "$fake_sysfs/video1"
+ln -s "$fake_sysfs/name.fifo" "$fake_sysfs/video1/name"
+rc=0
+timeout 2 env OMARCHY_V4L_SYSFS_PATH="$fake_sysfs" bash "$lister_list" >/dev/null 2>&1 || rc=$?
+(( rc == 1 )) || fail "the lister skips a FIFO name node promptly without hanging (expected 1, got $rc)"
+pass "the lister skips non-regular FIFO nodes promptly"
+
+# Regression (SX-1 & SX-2): pam-stack.sh identifies the PAM module field only
+# (preserving unrelated required lines whose arguments or custom module names
+# contain pam_faceauth.so/pam_u2f.so) and refuses non-regular FIFO files promptly.
+sx_tmp="$test_tmp/sx-pam"
+mkdir -p "$sx_tmp"
+(
+  source "$ROOT/install/helpers/pam-stack.sh"
+  face='auth      sufficient pam_faceauth.so socket=/run/faceauth/sock consent'
+  for spec in \
+    'unface|auth required pam_exec.so quiet /opt/checks/pam_faceauth.so' \
+    'unface|auth required otherpam_faceauth.so' \
+    'unfido2|auth required pam_exec.so quiet /opt/checks/pam_u2f.so' \
+    'unfido2|auth required otherpam_u2f.so'; do
+    mode=${spec%%|*}
+    unrelated=${spec#*|}
+    p="$sx_tmp/case.pam"
+    printf '%s\nauth include system-auth\n' "$unrelated" >"$p"
+    new=$(pam_stack_render "$p" "$mode" "$face") || fail "pam_stack_render failed on $mode ($unrelated)"
+    grep -qxF "$unrelated" <<<"$new" || fail "pam_stack_render ($mode) stripped unrelated line: $unrelated" "$new"
+    pam_stack_landed "$mode" "$face" "$(<"$p")" "$new" "$p" || fail "pam_stack_landed rejected preserved line ($mode)"
+  done
+
+  mkfifo "$sx_tmp/pipe.pam"
+  rc=0
+  timeout 2 bash -c 'source "$1"; pam_stack_render "$2" face "$3"' _ "$ROOT/install/helpers/pam-stack.sh" "$sx_tmp/pipe.pam" "$face" >/dev/null 2>&1 || rc=$?
+  (( rc != 0 && rc != 124 )) || fail "pam_stack_render refuses FIFO promptly without hanging (got $rc)"
+
+  rc=0
+  timeout 2 bash -c 'source "$1"; pam_stack_u2f_extras "$2"' _ "$ROOT/install/helpers/pam-stack.sh" "$sx_tmp/pipe.pam" >/dev/null 2>&1 || rc=$?
+  (( rc != 0 && rc != 124 )) || fail "pam_stack_u2f_extras refuses FIFO promptly without hanging (got $rc)"
+)
+pass "pam-stack matches only the PAM module field and refuses non-regular files promptly"

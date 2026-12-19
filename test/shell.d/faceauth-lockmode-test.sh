@@ -94,3 +94,15 @@ bindings="$ROOT/default/hypr/bindings/faceauth.lua"
 grep -q 'o.bind("SUPER + CTRL + SHIFT + L", "Cycle face walk-away lock mode", "omarchy-faceauth-lockmode")' "$bindings" || fail "the binding runs the script with no argument" "$(cat "$bindings")"
 grep -q 'if o.cmd_present("faceauth") then' "$bindings" || fail "the binding is listed only where faceauth is installed" "$(cat "$bindings")"
 pass "Super+Ctrl+Shift+L is one binding, listed only where faceauth is installed"
+
+# Regression (SX-3): unexpected flags or positional arguments exit nonzero
+# without mutating the walk-away lock mode.
+for bad_arg in --bogus --help extra; do
+  echo secure > "$STUB_MODE"
+  rc=0
+  run "$bad_arg" >/dev/null 2>&1 || rc=$?
+  (( rc != 0 )) || fail "lockmode rejects unexpected argument $bad_arg with nonzero exit"
+  [[ $(cat "$STUB_MODE") == "secure" ]] || fail "lockmode leaves mode unchanged on $bad_arg" "$(cat "$STUB_MODE")"
+  [[ ! -s $STUB_LOG ]] || fail "lockmode does not call faceauth on $bad_arg" "$(cat "$STUB_LOG")"
+done
+pass "lockmode rejects unexpected flags and positional arguments without changing mode"
