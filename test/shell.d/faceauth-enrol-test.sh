@@ -14,7 +14,7 @@ const qml = fs.readFileSync(path.join(root, 'shell/plugins/faceauth-enrol/Enrol.
 const manifest = JSON.parse(fs.readFileSync(path.join(root, 'shell/plugins/faceauth-enrol/manifest.json'), 'utf8'))
 
 assertEqual(manifest.id, 'omarchy.faceauth.enrol', 'the plugin id is what the daemon summons')
-assert(manifest.kinds.indexOf('overlay') !== -1 && manifest.entryPoints.overlay === 'Enrol.qml', 'it is an overlay with Enrol.qml as its entry point')
+assert(manifest.kinds.indexOf('service') !== -1 && manifest.entryPoints.service === 'Enrol.qml', 'it is an authentication service with Enrol.qml as its entry point')
 
 assert(/enrol_watch: true/.test(qml), 'the window watches the stream over its own socket connection')
 assert(/path: "\/run\/faceauth\/sock"/.test(qml), 'the socket is the daemon\'s')

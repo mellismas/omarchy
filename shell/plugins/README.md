@@ -42,8 +42,8 @@ User-installed plugins live alongside these conceptually but on disk under
 | OSD           | `omarchy.osd`             | `panel`                 | `osd/Osd.qml`                         |
 | Polkit agent  | `omarchy.polkit`          | `service`               | `polkit/PolkitAgent.qml`              |
 | Dock          | `omarchy.dock`            | `service`               | `dock/Dock.qml`                       |
-| Face consent  | `omarchy.faceauth`        | `overlay`               | `faceauth/Consent.qml`                |
-| Face enrolment | `omarchy.faceauth.enrol` | `overlay`               | `faceauth-enrol/Enrol.qml`            |
+| Face consent  | `omarchy.faceauth`        | `service`               | `faceauth/Consent.qml`                |
+| Face enrolment | `omarchy.faceauth.enrol` | `service`               | `faceauth-enrol/Enrol.qml`            |
 | Face presence | `omarchy.faceauth.presence` | `bar-widget`          | `faceauth-presence/BarWidget.qml`     |
 
 First-party bar-only widgets also carry manifests next to their QML files,

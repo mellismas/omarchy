@@ -7,7 +7,9 @@ import qs.Commons as Commons
 import qs.Ui
 
 // The enrollment walk-through. Opened by faceauthd (root) through
-// `omarchy-shell shell summon omarchy.faceauth.enrol` when a session starts.
+// `omarchy-shell shell summon omarchy.faceauth.enrol` when a session starts,
+// and kept by the shell as an authentication service (AuthServiceStore),
+// outside its object tree, like the consent card.
 // The window then watches the daemon's stream over its own socket
 // connection: one line per frame with where the face is, how big, which way
 // it is turned, the step at hand and whether the frame counts. It draws a

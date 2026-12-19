@@ -11,10 +11,10 @@
     ]
   },
   "kinds": [
-    "overlay"
+    "service"
   ],
   "keepLoaded": true,
   "entryPoints": {
-    "overlay": "Consent.qml"
+    "service": "Consent.qml"
   }
 }

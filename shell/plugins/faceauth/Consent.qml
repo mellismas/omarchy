@@ -9,7 +9,10 @@ import qs.Ui
 
 // Opened by faceauthd (root) through `omarchy-shell -s shell summon omarchy.faceauth`
 // for every elevation request, so no sudo or polkit request can proceed without
-// a window on the desktop. The payload, answer token included, reaches the shell
+// a window on the desktop. It is an authentication service that owns its
+// window, as the polkit agent is: the shell keeps it in AuthServiceStore,
+// outside its object tree, so no plugin can reach the token or answer(),
+// and summon and hide reach it only through the shell's isAuthWindow. The payload, answer token included, reaches the shell
 // over its own socket from omarchy-shell's stdin, so no command line shows it. It informs and it can kill; it cannot approve. The
 // approval is a nod the daemon watches for on its own camera, the account
 // password typed here and checked by the daemon against the system PAM stack,

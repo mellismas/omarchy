@@ -1319,6 +1319,22 @@ ShellRoot {
     return true
   }
 
+  // The face consent card and the enrollment walk-through are authentication
+  // services that own their windows, as the polkit agent does: built outside
+  // the host's object tree and kept in AuthServiceStore, which no plugin can
+  // reach, since the card holds the request's answer token. The daemon still
+  // opens and closes them with `shell summon` and `shell hide`; those hand
+  // the payload straight to the service, keep nothing of it on the shell,
+  // and answer only whether it was taken. No other authentication service
+  // (the lock, the polkit agent) is summoned.
+  function isAuthWindow(pluginId, manifest) {
+    var key = String(pluginId || "")
+    var meta = manifest && Util.isPlainObject(manifest.omarchy) ? manifest.omarchy : null
+    var sourceId = meta && meta.clonedFrom ? String(meta.clonedFrom) : key
+    return (sourceId === "omarchy.faceauth" || sourceId === "omarchy.faceauth.enrol")
+      && shell.isAuthenticationService(manifest, key)
+  }
+
   function summon(pluginId, payloadJson) {
     if (shell.startupDeferring || deferredStartupTimer.running) {
       if (!shell.pluginReloading) shell.syncPanelEntries()
@@ -1336,6 +1352,12 @@ ShellRoot {
     if (!shell.pluginRegistry.isEnabled(id)) {
       console.warn("summon: plugin not enabled, not summoning:", id)
       return false
+    }
+    // A face window not built yet (startup, a reload) is built now; the
+    // payload waits in AuthServiceStore until it is.
+    if (shell.isAuthWindow(id, plugins[id])) {
+      if (!AuthServiceStore.has(id)) shell.ensureService(id)
+      return AuthServiceStore.call(id, "open", String(payloadJson || ""), true)
     }
     // Bar widgets take no payload; payloadJson is dropped on this path.
     if (shell.isBarWidgetPanelPlugin(id)) {
@@ -1365,6 +1387,10 @@ ShellRoot {
   function hide(pluginId) {
     var id = shell.pluginRegistry.resolveEnabledId(pluginId)
     if (!id) return false
+    if (shell.isAuthWindow(id, shell.pluginRegistry.installedPlugins[id])) {
+      AuthServiceStore.call(id, "close", null, false)
+      return true
+    }
     if (shell.isBarWidgetPanelPlugin(id)) {
       var hidden = shell.bar && typeof shell.bar.hideBarWidget === "function"
         && shell.bar.hideBarWidget(id)
@@ -1522,6 +1548,10 @@ ShellRoot {
         if (m.kinds.indexOf(panelKinds[i]) !== -1) { matched = true; break }
       if (!matched) continue
       if (!shell.pluginRegistry.isEnabled(id)) continue
+      // Authentication UI is never a panel: whatever kinds its manifest
+      // declares, it is built only as a service (ensureService), so it is
+      // never in panelLoaders, where a plugin could reach it.
+      if (shell.isAuthenticationService(m, id)) continue
       var kind = m.kinds.indexOf("panel") !== -1 ? "panel"
         : (m.kinds.indexOf("overlay") !== -1 ? "overlay" : "menu")
       out.push({ id: id, manifest: m, kind: kind, keepLoaded: m.keepLoaded === true })
