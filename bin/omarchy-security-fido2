@@ -95,18 +95,22 @@ session   include system-auth'
 # cannot carry over exactly stops this setup before anything changes, as
 # it stops face setup (install/helpers/pam-stack.sh). Without face, stock
 # Omarchy's own rules stand. A stack it cannot tell about (one that is not
-# a regular file, cannot be read, or has a continued line) stops it too.
+# a regular file, cannot be read, or has a continued line, or includes one
+# such) stops it too.
 check_key_lines() {
   local file problems status
   for file in /etc/pam.d/sudo /etc/pam.d/polkit-1; do
     status=0
     pam_stack_has_line "$file" pam_faceauth consent || status=$?
     (( status == 1 )) && continue
-    if problems=$(pam_stack_key_problem "$file"); then
+    # A stack it cannot tell about stops setup even when the second reading
+    # finds nothing.
+    if problems=$(pam_stack_key_problem "$file") || (( status == 2 )); then
+      [[ -n $problems ]] || problems="$file (it, or a stack it includes, could not be read)"
       if (( status == 2 )); then
         echo -e "\e[31m${file##*/} cannot be read as a stack this setup can change:\e[0m" >&2
         printf '  %s\n' "$problems" >&2
-        echo "Make $file a regular file, readable, with no line continued by a backslash; then run this setup again." >&2
+        echo "Make $file, and each stack its auth lines include, a regular file, readable, with no line continued by a backslash; then run this setup again." >&2
         exit 2
       fi
       echo -e "\e[31m${file##*/} has a FIDO2 line face authentication cannot take over:\e[0m" >&2

@@ -464,22 +464,74 @@ pam_stack_u2f_extras() {
   ' "$1"
 }
 
-# Whether FILE has an active auth line whose module field is MOD.so (as
-# `on` reads it), with WORD among its words when WORD is given: 0 when it
-# does, 1 when it certainly does not (a FILE that does not exist at all
-# included), and 2 when it cannot tell (a FILE that is not a regular file
-# or cannot be read, one with a continued line, or an awk failure).
+# Whether the stack FILE has an active auth line whose module field is
+# MOD.so (as `on` reads it), with WORD among its words when WORD is given,
+# as Linux-PAM runs the stack: an auth line whose control is `include` or
+# `substack` (any case, as libpam reads them) runs the stack it names, an
+# absolute path as given and a bare name in FILE's own directory (libpam's
+# config directory, /etc/pam.d, whichever stack names it), so that stack is
+# read the same way, to pam_stack_include_depth files deep. (`@include` is
+# Debian's, not Linux-PAM's: libpam reads it as a bad type, not an include.)
+# Returns 0 when it does, 1 when it certainly does not (a FILE that does
+# not exist at all included), and 2 when it cannot tell: a FILE, or a stack
+# it includes, that is not a regular file or cannot be read, one with a
+# continued line, an include it cannot name, an included stack that does
+# not exist, an include loop or the depth cap, or an awk failure. A line
+# found anywhere it can read answers 0.
+pam_stack_include_depth=16
+
 pam_stack_has_line() {
-  local file=$1 mod=$2 word=${3:-} status=0
-  [[ -e $file || -L $file ]] || return 1
+  local -A pam_stack_seen=() pam_stack_done=()
+  local pam_stack_confdir
+  pam_stack_confdir=$(dirname -- "$1")
+  pam_stack_has_line_in "$1" "$2" "${3:-}" 0
+}
+
+pam_stack_has_line_in() {
+  local file=$1 mod=$2 word=$3 depth=$4 out status=0 target rc unsure=0
+  (( depth == 0 )) && ! [[ -e $file || -L $file ]] && return 1
   [[ -f $file && -r $file ]] || return 2
-  awk -v mod="$mod" -v word="$word" "$pam_stack_awk_lib"'
+  [[ -n ${pam_stack_done[$file]+x} ]] && return "${pam_stack_done[$file]}"
+  [[ -n ${pam_stack_seen[$file]+x} ]] && return 2
+  (( depth >= pam_stack_include_depth )) && return 2
+  # awk prints each auth include's target and exits 0 for found, 1 for
+  # not found, 2 for a continued line or a nameless include.
+  out=$(awk -v mod="$mod" -v word="$word" "$pam_stack_awk_lib"'
     cont($0) { c = 1 }
     on($0, mod) && (word == "" || has($0, word)) { found = 1 }
+    {
+      n = wds($0, w); t = w[1]; sub(/^-/, "", t)
+      if (n >= 2 && tolower(t) == "auth" && (tolower(w[2]) == "include" || tolower(w[2]) == "substack")) {
+        if (n < 3) c = 1
+        else print w[3]
+      }
+      delete w
+    }
     END { exit(c ? 2 : (found ? 0 : 1)) }
-  ' "$file" || status=$?
-  (( status <= 1 )) && return "$status"
-  return 2
+  ' "$file") || status=$?
+  (( status == 0 )) && { pam_stack_done[$file]=0; return 0; }
+  (( status == 1 )) || { pam_stack_done[$file]=2; return 2; }
+  pam_stack_seen[$file]=1
+  while IFS= read -r target; do
+    [[ -n $target ]] || continue
+    [[ $target == /* ]] || target=$pam_stack_confdir/$target
+    rc=0
+    if [[ -e $target || -L $target ]]; then
+      pam_stack_has_line_in "$target" "$mod" "$word" $((depth + 1)) || rc=$?
+    else
+      rc=2
+    fi
+    if (( rc == 0 )); then
+      unset 'pam_stack_seen[$file]'
+      pam_stack_done[$file]=0
+      return 0
+    fi
+    (( rc == 2 )) && unsure=1
+  done <<<"$out"
+  unset 'pam_stack_seen[$file]'
+  rc=$(( unsure ? 2 : 1 ))
+  pam_stack_done[$file]=$rc
+  return "$rc"
 }
 
 # Whether FILE has an active pam_u2f or pam_faceauth key-fallback line,

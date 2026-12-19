@@ -51,6 +51,16 @@ function call(id, method, arg, queue) {
   return true
 }
 
+// Drop the calls held for ID, so a window hidden or turned off before it
+// was built never shows what was asked of it before. Returns whether any
+// were held.
+function cancel(id) {
+  var key = String(id || "")
+  var held = pending[key] !== undefined
+  delete pending[key]
+  return held
+}
+
 function isTrusted(id) {
   return trustedIds[String(id || "")] === true
 }

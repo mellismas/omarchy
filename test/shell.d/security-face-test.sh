@@ -27,6 +27,12 @@ store="$test_tmp/store"
 udev="$test_tmp/udev.rules.d"
 out="$test_tmp/out.log"
 mkdir -p "$stub_bin" "$pamd" "$backups" "$store" "$udev"
+# The stacks here include system-auth, and the PAM reads follow auth
+# includes, so the scratch tree has one, as a machine does, with no key
+# line in it, and so does the scratch directory the stacks read on their
+# own are written in.
+printf '#%%PAM-1.0\nauth       [success=1 default=bad]     pam_unix.so          try_first_pass nullok\nauth       required                    pam_deny.so\nauth       required                    pam_permit.so\naccount    required                    pam_unix.so\n' >"$pamd/system-auth"
+cp "$pamd/system-auth" "$test_tmp/system-auth"
 # Every run maps /etc/udev/rules.d into the scratch tree, whichever runner
 # starts it.
 export TEST_UDEV="$udev"
@@ -1596,3 +1602,105 @@ run_script "$setup" present ok match "" --bogus || rc=$?
 grep -q '^Usage: omarchy setup security face' "$out" || fail "face setup prints its usage for an empty argument followed by --bogus" "$(cat "$out")"
 [[ ! -s $calls ]] || fail "face setup does nothing for an empty argument followed by --bogus" "$(cat "$calls")"
 pass "face setup refuses an empty argument followed by another before doing anything"
+
+# Regression (round 7, SX-8): Linux-PAM runs the stack an auth line names
+# with `include` or `substack`, so whether a stack has a line is answered
+# for the stack as PAM runs it: included files are followed (a bare name
+# beside the stack, an absolute path as given), to a depth cap and without
+# loops, and anything on the way it cannot read makes it cannot tell (2).
+# The key lane then stays off while an included file reads the key outside
+# the daemon. An Arch-style chain (sudo and polkit-1 including
+# system-auth) still answers for certain, so the lane is written there.
+(
+  source "$ROOT/install/helpers/pam-stack.sh"
+  d="$test_tmp/sx8"
+  mkdir -p "$d"
+  bad=""
+  has() {
+    local rc=0
+    pam_stack_has_line "$2" "$3" ${4:+"$4"} 2>/dev/null || rc=$?
+    (( rc == $5 )) || bad+="$1: rc=$rc, want $5; "
+  }
+  fb='auth      sufficient pam_faceauth.so socket=/run/faceauth/sock key-fallback cue'
+  u2f='auth sufficient pam_u2f.so cue authfile=/etc/fido2/fido2'
+  # The Arch-style chain, synthetic: no pam_u2f anywhere.
+  cat >"$d/system-auth" <<'PAM'
+#%PAM-1.0
+
+auth       required                    pam_faillock.so      preauth
+-auth      [success=2 default=ignore]  pam_systemd_home.so
+auth       [success=1 default=bad]     pam_unix.so          try_first_pass nullok
+auth       [default=die]               pam_faillock.so      authfail
+auth       optional                    pam_permit.so
+auth       required                    pam_env.so
+auth       required                    pam_faillock.so      authsucc
+
+-account   [success=1 default=ignore]  pam_systemd_home.so
+account    required                    pam_unix.so
+account    optional                    pam_permit.so
+account    required                    pam_time.so
+
+-password  [success=1 default=ignore]  pam_systemd_home.so
+password   required                    pam_unix.so          try_first_pass nullok shadow
+password   optional                    pam_permit.so
+
+-session   optional                    pam_systemd_home.so
+session    required                    pam_limits.so
+session    required                    pam_unix.so
+session    optional                    pam_permit.so
+PAM
+  printf '#%%PAM-1.0\n%s\nauth\t\tinclude\t\tsystem-auth\naccount\t\tinclude\t\tsystem-auth\nsession\t\tinclude\t\tsystem-auth\n' "$fb" >"$d/sudo"
+  printf '#%%PAM-1.0\nauth       include      system-auth\naccount    include      system-auth\npassword   include      system-auth\nsession    include      system-auth\n' >"$d/polkit-1"
+  has "arch sudo pam_u2f" "$d/sudo" pam_u2f "" 1
+  has "arch sudo key-fallback" "$d/sudo" pam_faceauth key-fallback 0
+  has "arch polkit-1 pam_u2f" "$d/polkit-1" pam_u2f "" 1
+  has "arch polkit-1 pam_unix, through the include" "$d/polkit-1" pam_unix "" 0
+
+  # include and substack of a file with pam_u2f in it, by name and by path.
+  printf '%s\n' "$u2f" >"$d/other"
+  for line in 'auth include other' 'auth substack other' "auth include $d/other" '-auth [success=ok] pam_unix.so' 'AUTH Include other'; do
+    printf '%s\nauth include system-auth\n' "$line" >"$d/case"
+    want=0
+    [[ $line == '-auth [success=ok] pam_unix.so' ]] && want=1
+    has "'$line'" "$d/case" pam_u2f "" "$want"
+  done
+  # A non-auth include is not part of the auth stack.
+  printf 'account include other\nauth include system-auth\n' >"$d/case"
+  has "account include" "$d/case" pam_u2f "" 1
+
+  # What it cannot follow is cannot tell.
+  printf 'auth include absent\n' >"$d/case"; has "missing include" "$d/case" pam_u2f "" 2
+  mkfifo "$d/fifo"; printf 'auth include fifo\n' >"$d/case"; has "FIFO include" "$d/case" pam_u2f "" 2
+  printf 'auth required pam_exec.so quiet \\\nauth include system-auth\n' >"$d/cont"
+  printf 'auth include cont\n' >"$d/case"; has "continued include" "$d/case" pam_u2f "" 2
+  printf 'auth include loop-b\n' >"$d/loop-a"; printf 'auth include loop-a\n' >"$d/loop-b"
+  has "include loop" "$d/loop-a" pam_u2f "" 2
+  for i in $(seq 1 20); do printf 'auth include deep%d\n' $((i + 1)) >"$d/deep$i"; done
+  printf 'auth required pam_unix.so\n' >"$d/deep21"
+  has "include past the depth cap" "$d/deep1" pam_u2f "" 2
+  # `@include` is Debian's: Arch's libpam reads it as a bad type, never an
+  # include, so it is not followed (common-auth is not even there).
+  printf '@include common-auth\nauth include system-auth\n' >"$d/case"; has "@include" "$d/case" pam_u2f "" 1
+  # A bare name is looked up in the config directory (the top stack's), as
+  # libpam does, even from a stack included by its absolute path.
+  mkdir -p "$d/elsewhere"
+  printf 'auth include other\n' >"$d/elsewhere/by-path"
+  printf 'auth required pam_unix.so\n' >"$d/elsewhere/other"
+  printf "auth include $d/elsewhere/by-path\n" >"$d/case"; has "bare name under an absolute include" "$d/case" pam_u2f "" 0
+
+  # The key lane: off while polkit-1 includes a file with pam_u2f, on for
+  # the plain Arch-style chain.
+  writes="$test_tmp/sx8-writes"
+  pam_stack_write() { echo "write $1" >>"$writes"; }
+  pam_stack_remove_locked() { echo "remove $1" >>"$writes"; return 1; }
+  printf 'face\n' >"$d/lock-face"
+  printf '#%%PAM-1.0\nauth include other\nauth include system-auth\n' >"$d/polkit-u2f"
+  : >"$writes"
+  rc=0; pam_stack_key_lane_locked "$d/lane" "$d/lock-face" "$d/sudo" "$d/polkit-u2f" 2>/dev/null || rc=$?
+  ! grep -q '^write' "$writes" || bad+="lane written while polkit-1 includes pam_u2f (rc=$rc); "
+  : >"$writes"
+  rc=0; pam_stack_key_lane_locked "$d/lane" "$d/lock-face" "$d/sudo" "$d/polkit-1" 2>/dev/null || rc=$?
+  (( rc == 0 )) && grep -q "^write $d/lane" "$writes" || bad+="lane not written for the Arch-style chain (rc=$rc $(tr '\n' ' ' <"$writes")); "
+  [[ -z $bad ]] || fail "pam_stack_has_line answers for the stack as PAM runs it, includes and substacks followed" "$bad"
+)
+pass "pam_stack_has_line follows auth includes and substacks, and cannot tell where it cannot follow them"

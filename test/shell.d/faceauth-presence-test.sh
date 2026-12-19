@@ -125,3 +125,68 @@ const failedRead = exit(1, false)
 assert(failedRead.calls === '' && failedRead.widget.watching === false, 'a failed read relays nothing and hides the widget')
 JS
 pass "a switch the daemon takes refreshes the widget on every monitor"
+
+# Regression (round 7, K-2 busy): a refresh that reaches a widget while its
+# own read is out is not dropped: it waits, and runs once that read ends,
+# so two monitors never stay on different modes after a switch. The click
+# and the menu both switch this way.
+run_node_test <<'JS'
+const fs = require('fs')
+const vm = require('vm')
+const qml = fs.readFileSync(path.join(root, 'shell/plugins/faceauth-presence/BarWidget.qml'), 'utf8')
+const base = fs.readFileSync(path.join(root, 'shell/Ui/BarWidget.qml'), 'utf8')
+const fn = (source, name) => source.match(new RegExp('  function ' + name + '\\([^]*?\\n  }'))[0]
+const exitedBody = qml.match(/onExited: function\(exitCode\) \{([\s\S]*?)\n    \}/)[1]
+const widgets = []
+const bar = { moduleWidgets: () => widgets }
+function make() {
+  let runs = 0
+  const root = vm.createContext({
+    bar, moduleName: 'omarchy.faceauth.presence', mode: 'default', watching: true, secureAvailable: true,
+    busy: false, switching: false, menuOpen: false, refreshPending: false,
+    watchdog: { restart() {}, stop() {} },
+    modeProc: { set running(v) { if (v) runs++ } },
+    runs: () => runs,
+  })
+  root.root = root
+  Object.defineProperty(root, 'secure', { get() { return root.mode === 'secure' } })
+  for (const name of ['choose', 'refresh', 'applyLine', 'toggle']) vm.runInContext(fn(qml, name), root)
+  vm.runInContext(fn(base, 'broadcast'), root)
+  vm.runInContext('function exited(exitCode) {' + exitedBody + '\n}', root)
+  widgets.push(root)
+  return root
+}
+const line = mode => JSON.stringify({ presence: { watching: true, mode } })
+for (const how of ['menu', 'click']) {
+  widgets.length = 0
+  const a = make(), b = make()
+  b.refresh()
+  if (how === 'menu') a.choose('secure')
+  else a.toggle()
+  a.applyLine(line('secure')); a.exited(0)
+  a.applyLine(line('secure')); a.exited(0)
+  b.applyLine(line('default')); b.exited(0)
+  assertEqual(b.runs(), 2, how + ': the peer reads again once its own read ends')
+  b.applyLine(line('secure')); b.exited(0)
+  assertEqual(a.mode + ' ' + b.mode, 'secure secure', how + ': both monitors end on the mode the daemon holds')
+  assertEqual(b.runs() + ' ' + b.busy, '2 false', how + ': and the peer reads no more than that')
+}
+widgets.length = 0
+const idle = make()
+idle.refresh(); idle.applyLine(line('default')); idle.exited(0)
+assertEqual(idle.runs() + ' ' + idle.busy, '1 false', 'a refresh on an idle widget reads once')
+// The watchdog path: a read that never answers is given up on, and a
+// refresh that waited for it runs then.
+const watchdogBody = qml.match(/id: watchdog[\s\S]*?onTriggered: \{([\s\S]*?)\n    \}/)[1]
+widgets.length = 0
+const stuck = make()
+vm.runInContext('function watchdogFired() {' + watchdogBody + '\n}', stuck)
+stuck.refresh()
+stuck.refresh()
+assertEqual(stuck.runs(), 1, 'a refresh while the read is out does not start another')
+stuck.watchdogFired()
+assertEqual(stuck.runs() + ' ' + stuck.busy, '2 true', 'the refresh that waited runs once the watchdog gives up on the read')
+stuck.applyLine(line('secure')); stuck.exited(0)
+assertEqual(stuck.runs() + ' ' + stuck.busy + ' ' + stuck.mode, '2 false secure', 'and reads the mode, no more than once')
+JS
+pass "a refresh that reaches a busy widget runs once its read ends, so every monitor agrees"

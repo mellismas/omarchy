@@ -364,3 +364,18 @@ printf '%s\nauth include system-auth\n' "$session_line" >"$pamd/sudo"
 invoke_remove
 grep -qxF "$session_line" "$pamd/sudo" || fail "--disable keeps a pam_u2f session line" "$(cat "$pamd/sudo")"
 pass "--active answers 2 for a stack it cannot read, and only auth lines count for --active and --disable"
+
+# Regression (round 7, X optional): a stack the face check cannot tell about
+# stops FIDO2 setup even when a second, clean reading finds no problem in
+# it: pam_stack_has_line's 2 alone is enough.
+check_fn=$(sed -n '/^check_key_lines() {$/,/^}$/p' "$remove")
+[[ -n $check_fn ]] || fail "omarchy-security-fido2 has check_key_lines"
+rc=0
+(
+  eval "$check_fn"
+  pam_stack_has_line() { return 2; }
+  pam_stack_key_problem() { return 1; }
+  check_key_lines
+) >/dev/null 2>&1 || rc=$?
+(( rc == 2 )) || fail "a stack pam_stack_has_line cannot tell about stops FIDO2 setup with 2" "rc=$rc"
+pass "a stack the face check cannot tell about stops FIDO2 setup"

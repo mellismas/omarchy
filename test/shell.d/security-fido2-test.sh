@@ -18,6 +18,10 @@ authfile="$authdir/fido2"
 pamd="$test_tmp/pam.d"
 setup_copy="$test_tmp/setup.sh"
 mkdir -p "$stub_bin" "$pamd"
+# The stacks here include system-auth, and the PAM reads follow auth
+# includes, so the scratch tree has one, as a machine does, with no key
+# line in it.
+printf '#%%PAM-1.0\nauth       [success=1 default=bad]     pam_unix.so          try_first_pass nullok\nauth       required                    pam_deny.so\nauth       required                    pam_permit.so\naccount    required                    pam_unix.so\n' >"$pamd/system-auth"
 
 cleanup() {
   rm -rf "$test_tmp"

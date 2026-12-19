@@ -27,6 +27,8 @@ BarWidget {
   property bool busy: false
   property bool switching: false
   property bool menuOpen: false
+  // A refresh asked for while a read or a switch was out, run once it ends.
+  property bool refreshPending: false
 
   readonly property string secureUnavailableHint: I18n.t("facePresence.secureUnavailableHint")
 
@@ -49,8 +51,15 @@ BarWidget {
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
+  // A refresh that arrives while the widget is busy (a peer's relayed
+  // refresh during this one's own read, say) is not dropped: it waits and
+  // runs when that ends, so every monitor ends on the daemon's mode.
   function refresh() {
-    if (root.busy) return
+    if (root.busy) {
+      root.refreshPending = true
+      return
+    }
+    root.refreshPending = false
     root.busy = true
     root.switching = false
     watchdog.restart()
@@ -104,6 +113,9 @@ BarWidget {
       } else if (wasSwitch) {
         root.broadcast("refresh")
       }
+      // A refresh that waited for this read or switch runs now, unless one
+      // has just started above.
+      if (root.refreshPending && !root.busy) root.refresh()
     }
   }
 
@@ -145,6 +157,7 @@ BarWidget {
     onTriggered: {
       root.busy = false
       root.watching = false
+      if (root.refreshPending) root.refresh()
     }
   }
 
