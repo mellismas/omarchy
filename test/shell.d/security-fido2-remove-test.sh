@@ -293,14 +293,16 @@ printf '%s\nauth include system-auth\n' "$face_sudo" >"$pamd/sudo"
 pass "--active checks only active pam_u2f and key-fallback directives"
 
 # Regression (SX-1): --active and --disable match only the PAM module field,
-# never a module name inside another module's argument, path, or suffix.
+# never a module name inside another module's arguments or with a prefix.
 for unrelated in \
   'auth required pam_exec.so quiet /opt/checks/pam_u2f.so' \
-  'auth required otherpam_u2f.so' \
-  'auth required /opt/other/pam_u2f.so'; do
+  'auth required otherpam_u2f.so'; do
   printf '%s\nauth include system-auth\n' "$unrelated" >"$pamd/sudo"
   ! invoke_active || fail "--active ignores unrelated PAM line: $unrelated"
   invoke_remove
   grep -qxF "$unrelated" "$pamd/sudo" || fail "--disable preserves unrelated PAM line: $unrelated" "$(cat "$pamd/sudo")"
 done
-pass "--active and --disable match only the PAM module field"
+# A pam_u2f module named by its path is still pam_u2f, so FIDO2 is active.
+printf '%s\nauth include system-auth\n' 'auth sufficient /usr/lib/security/pam_u2f.so cue authfile=/etc/fido2/fido2' >"$pamd/sudo"
+invoke_active || fail "--active counts a pam_u2f module named by its path" "$(cat "$pamd/sudo")"
+pass "--active and --disable match only the PAM module field; --active counts a pam_u2f named by its path"

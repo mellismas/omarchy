@@ -3,16 +3,32 @@ function promptLooksFingerprint(text) {
   return s.indexOf("finger") !== -1 || s.indexOf("fprint") !== -1 || s.indexOf("swipe") !== -1
 }
 
+// The words of a PAM auth line from its module field on (the module, then
+// its arguments), or none for any other line. A line is `[-]type control
+// module args`, the control one word or a bracketed group that can hold
+// spaces, and everything after `#` is a comment, so a module named in
+// another module's arguments is not on the line.
+function pamAuthWords(rawLine) {
+  var line = String(rawLine || "").replace(/#.*$/, "")
+  var match = line.match(/^\s*-?auth\s+(?:\[[^\]]*\]\s*|[^\s\[]\S*\s+)(\S[\s\S]*)?$/)
+  return match && match[1] ? match[1].split(/\s+/).filter(function(word) { return word !== "" }) : []
+}
+
+// Whether a module field names MODULE (`pam_fprintd.so`): the name itself,
+// or a path to it, which counts by its file name. A prefixed name
+// (otherpam_fprintd.so) is another module.
+function pamModuleIs(field, module) {
+  var name = String(field || "")
+  return name === module || name.slice(-(module.length + 1)) === "/" + module
+}
+
 function fingerprintConfiguredFromPamConfig(raw) {
   // Fingerprint is available whenever pam_fprintd appears anywhere in the auth
   // stack — it need not be the first module. A clamshell gate (pam_exec) may
   // legitimately precede it to skip fingerprint while the lid is closed.
   var lines = String(raw || "").split("\n")
   for (var i = 0; i < lines.length; i++) {
-    var line = lines[i].replace(/#.*$/, "").replace(/^\s+|\s+$/g, "")
-    if (!line) continue
-    if (!line.match(/^auth\s+/)) continue
-    if (line.indexOf("pam_fprintd.so") !== -1) return true
+    if (pamModuleIs(pamAuthWords(lines[i])[0], "pam_fprintd.so")) return true
   }
   return false
 }
@@ -24,10 +40,8 @@ function faceConsentConfiguredFromPamConfig(raw) {
   // it stays hidden until PAM actually asks for a password.
   var lines = String(raw || "").split("\n")
   for (var i = 0; i < lines.length; i++) {
-    var line = lines[i].replace(/#.*$/, "").replace(/^\s+|\s+$/g, "")
-    if (!line) continue
-    if (!line.match(/^auth\s+/)) continue
-    if (line.indexOf("pam_faceauth.so") !== -1 && line.match(/(^|\s)consent(\s|$)/)) return true
+    var words = pamAuthWords(lines[i])
+    if (pamModuleIs(words[0], "pam_faceauth.so") && words.indexOf("consent", 1) !== -1) return true
   }
   return false
 }

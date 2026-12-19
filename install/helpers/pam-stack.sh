@@ -3,10 +3,14 @@
 # then face, then the key, then the password. While face is set up the key
 # line is the face daemon's own (pam_faceauth's key-fallback line), never
 # pam_u2f, so every use of the key goes through the daemon; without face it
-# is pam_u2f, as Omarchy has always written it. A line counts only when it
-# is not commented out (^[^#]*module.so), for placing and for removing
-# alike, and every change replaces the whole file in one step, one change
-# at a time on the whole machine (pam_stack_locked).
+# is pam_u2f, as Omarchy has always written it. A line is a module's only
+# when its module field, the word after the type and the control (one
+# word, or a bracketed group that can hold spaces), is that module's name
+# or a path to it, everything after `#` being a comment, for placing and for
+# removing alike; a module named in another line's arguments is not on
+# that line. Every change replaces the whole file in one step, one change
+# at a time on the whole machine (pam_stack_locked), and a path that is not
+# a regular file is refused rather than read (pam_stack_regular).
 
 # The start of our pam_u2f line in each stack, as FIDO2 setup writes it.
 pam_stack_u2f_base() {
@@ -22,20 +26,34 @@ pam_stack_u2f_line() {
   echo "$(pam_stack_u2f_base "$1") cue authfile=/etc/fido2/fido2"
 }
 
-# The awk functions every mode uses. `on` is the active-line test; `wds`
-# splits a line's active part into words. A face line is pam_faceauth's
-# consent or look line, a key line its key-fallback line. `u2f_opts` reads
-# a pam_u2f line in our form (sufficient, Omarchy's key file once, and
-# nothing but `cue` and the PIN and user verification words besides, each
-# at most once) as the words a key-fallback line mirrors, and any other
-# pam_u2f line as "-"; `fb_opts` reads a key-fallback line the same way.
+# The awk functions every mode uses. `module` is a line's module field,
+# read from its active part, and `on` the test every check of a line's
+# module goes through: the field is MOD.so, or a path ending in /MOD.so,
+# since a module named by its path counts by its file name, so a line that
+# runs /usr/lib/security/pam_u2f.so is a pam_u2f line (one setup did not
+# write, which the checks below then refuse to carry over). A name inside
+# the arguments, or one with a prefix (otherpam_u2f.so), never counts.
+# `wds` splits a line's active part into words. A face line is pam_faceauth's consent or look
+# line, a key line its key-fallback line. `u2f_opts` reads a pam_u2f line
+# in our form (sufficient, Omarchy's key file once, and nothing but `cue`
+# and the PIN and user verification words besides, each at most once) as
+# the words a key-fallback line mirrors, and any other pam_u2f line as "-";
+# `fb_opts` reads a key-fallback line the same way.
 # The words keep each of absent, `=0` and `=1`, which pam_u2f treats
 # differently. `problems` names every key line face setup cannot take over
 # exactly, and a second key line. `plain` reads sudo's face line in the
 # jump form an earlier setup wrote as `sufficient`.
 pam_stack_awk_lib='
-function on(l, mod) { return l ~ ("^[^#]*" mod "\\.so") }
 function act(l) { sub(/#.*/, "", l); return l }
+function module(l,   s) {
+  s = act(l)
+  if (!sub(/^[ \t]*[^ \t]+[ \t]+/, "", s)) return ""
+  if (s ~ /^\[/) { if (!sub(/^\[[^\]]*\][ \t]*/, "", s)) return "" }
+  else if (!sub(/^[^ \t]+[ \t]+/, "", s)) return ""
+  sub(/[ \t].*/, "", s)
+  return s
+}
+function on(l, mod,   m, t, n) { m = module(l); t = "/" mod ".so"; n = length(m) - length(t); return m == mod ".so" || (n >= 0 && substr(m, n + 1) == t) }
 function wds(l, w,   a, n, k, m) { n = split(act(l), a, /[ \t]+/); m = 0; for (k = 1; k <= n; k++) if (a[k] != "") w[++m] = a[k]; return m }
 function has(l, word,   w, n, k) { n = wds(l, w); for (k = 1; k <= n; k++) if (w[k] == word) return 1; return 0 }
 function is_fb(l) { return on(l, "pam_faceauth") && has(l, "key-fallback") }
@@ -90,6 +108,15 @@ function problems(n, line, out,   i, keys, m) {
 }
 '
 
+# Fail (status 2, the reason on stderr) unless FILE is a regular file, or a
+# link to one: a FIFO or a device would hang the read or feed it something
+# that is not a stack.
+pam_stack_regular() {
+  [[ -f $1 ]] && return 0
+  echo "not a regular file: $1" >&2
+  return 2
+}
+
 # Print FILE as it should be, or fail (status 3, the reason on stderr)
 # where the key line cannot be carried over exactly: face setup takes over
 # the key lines, and never substitutes a default for a word it cannot read.
@@ -117,6 +144,7 @@ function problems(n, line, out,   i, keys, m) {
 # Sudo's face line in the old jump form is written back as `sufficient`.
 pam_stack_render() {
   local file=$1 mode=$2 line=$3 u2fbase
+  pam_stack_regular "$file" || return
   u2fbase=$(pam_stack_u2f_base "$file")
   awk -v mode="$mode" -v face="$line" -v u2fbase="$u2fbase" "$pam_stack_awk_lib"'
     { line[NR] = $0 }
@@ -180,6 +208,7 @@ pam_stack_render() {
 # control or key file it cannot carry, or a second key line), one per line
 # of output with the reason. Returns 1 when there is none.
 pam_stack_key_problem() {
+  pam_stack_regular "$1" || return
   awk "$pam_stack_awk_lib"'
     { line[NR] = $0 }
     END { m = problems(NR, line, why); for (i = 1; i <= m; i++) print why[i]; exit (m ? 0 : 1) }
@@ -295,6 +324,7 @@ pam_stack_needed() {
 
 pam_stack_place_locked() {
   local file=$1 mode=$2 line=$3 old new
+  pam_stack_regular "$file" || return 2
   old=$(<"$file")
   new=$(pam_stack_render "$file" "$mode" "$line" 2>/dev/null) || return 2
   [[ $new != "$old" ]] || return 1
@@ -358,10 +388,10 @@ account    include                     system-local-login'
 # a change, 1 for none, 2 for a failure.
 pam_stack_key_lane_locked() {
   local lane=$1 face=$2 sudo_stack=$3 polkit_stack=$4
-  if [[ -f $face && -f $sudo_stack ]] &&
-    awk "$pam_stack_awk_lib"' is_fb($0) { found = 1; exit 0 } END { exit(found ? 0 : 1) }' "$sudo_stack" &&
-    ! grep -qE '^[^#]*pam_u2f\.so' "$sudo_stack" &&
-    ! { [[ -f $polkit_stack ]] && grep -qE '^[^#]*pam_u2f\.so' "$polkit_stack"; }; then
+  if [[ -f $face ]] &&
+    pam_stack_has_line "$sudo_stack" pam_faceauth key-fallback &&
+    ! pam_stack_has_line "$sudo_stack" pam_u2f &&
+    ! pam_stack_has_line "$polkit_stack" pam_u2f; then
     [[ -f $lane && ! -L $lane && $(<"$lane") == "$pam_stack_key_lane_stack" ]] && return 1
     pam_stack_write "$lane" "$pam_stack_key_lane_stack" || return 2
     return 0
@@ -380,8 +410,13 @@ pam_stack_key_lane() {
 # must be exactly one of them and no pam_u2f line beside a key-fallback
 # line. Fails, with the reason on stdout, for no key line, more than one,
 # or one the scripts cannot carry: the same policy the daemon reads
-# (faceauth doctor's key rows).
+# (faceauth doctor's key rows). A FILE that is not a regular file fails
+# the same way.
 pam_stack_u2f_extras() {
+  if ! pam_stack_regular "$1"; then
+    echo "a stack that is not a regular file"
+    return 1
+  fi
   awk "$pam_stack_awk_lib"'
     is_fb($0) { fbs++; fl = $0 }
     on($0, "pam_u2f") { u2fs++; ul = $0 }
@@ -396,13 +431,20 @@ pam_stack_u2f_extras() {
   ' "$1"
 }
 
+# Exit 0 when FILE, a regular file, has an active line whose module field
+# is MOD.so (as `on` reads it), with WORD among its words when WORD is
+# given; 1 otherwise, a missing or non-regular FILE included.
+pam_stack_has_line() {
+  local file=$1 mod=$2 word=${3:-}
+  [[ -f $file ]] || return 1
+  awk -v mod="$mod" -v word="$word" "$pam_stack_awk_lib"'
+    on($0, mod) && (word == "" || has($0, word)) { found = 1; exit 0 }
+    END { exit(found ? 0 : 1) }
+  ' "$file"
+}
+
 # Exit 0 when FILE has an active pam_u2f or pam_faceauth key-fallback line,
 # ignoring full-line and inline comments.
 pam_stack_has_fido2() {
-  local file=$1
-  [[ -f $file ]] || return 1
-  awk "$pam_stack_awk_lib"'
-    on($0, "pam_u2f") || is_fb($0) { found = 1; exit 0 }
-    END { exit(found ? 0 : 1) }
-  ' "$file"
+  pam_stack_has_line "$1" pam_u2f || pam_stack_has_line "$1" pam_faceauth key-fallback
 }

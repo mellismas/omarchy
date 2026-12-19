@@ -13,6 +13,13 @@
 # chord then stays in default and says why.
 set -euo pipefail
 
+# The chord runs it bare; any argument is a mistake, refused before the
+# daemon is asked anything.
+if (( $# )); then
+  echo "Usage: omarchy-faceauth-lockmode (takes no arguments)" >&2
+  exit 2
+fi
+
 if omarchy-cmd-present faceauth; then
   now=$(faceauth presence mode 2>/dev/null) || now=""
   if [[ $now == *'"watching":true'* ]]; then

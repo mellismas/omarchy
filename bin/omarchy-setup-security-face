@@ -68,13 +68,14 @@ polkit_face_line='auth      [success=done auth_err=die default=ignore] pam_facea
 # replaced rather than kept.
 write_face_line() {
   local file="$1" line="$2"
+  pam_stack_regular "$file" || return 1
   if ! pam_stack_needed "$file" face "$line"; then
     echo "${file##*/} is already configured for face authentication."
     return 0
   fi
   if grep -qxF "$line" "$file" || grep -qxF "${line/sufficient/[success=done authinfo_unavail=1 default=ignore]}" "$file"; then
     echo "Moving the face line in ${file##*/} into place, with the key through face authentication..."
-  elif grep -qE '^[^#]*pam_faceauth\.so' "$file"; then
+  elif pam_stack_has_line "$file" pam_faceauth; then
     echo "Replacing a face line in ${file##*/} that setup did not write..."
   else
     echo "Configuring ${file##*/} for face authentication..."

@@ -40,7 +40,7 @@ strip_face_line() {
   local file="$1" status=0
   [[ -f $file ]] || return 0
   pam_stack_needed "$file" unface "" || return 0
-  if grep -qE '^[^#]*pam_faceauth\.so.*[[:space:]]key-fallback([[:space:]]|$)' "$file"; then
+  if pam_stack_has_line "$file" pam_faceauth key-fallback; then
     echo "Removing face authentication from ${file##*/}; the security key goes back to its own FIDO2 line..."
   else
     echo "Removing face authentication from ${file##*/}..."
