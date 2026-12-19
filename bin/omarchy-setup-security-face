@@ -117,8 +117,10 @@ account    include      system-auth
 password   include      system-auth
 session    include      system-auth"
 
+# A polkit-1 that is there in any form, a FIFO included, goes the place
+# way, which refuses anything but a regular file, and is never written over.
 create_polkit_locked() {
-  if [[ -f /etc/pam.d/polkit-1 ]]; then
+  if [[ -e /etc/pam.d/polkit-1 || -L /etc/pam.d/polkit-1 ]]; then
     pam_stack_place_locked /etc/pam.d/polkit-1 face "$polkit_face_line"
     return
   fi
@@ -415,7 +417,10 @@ add_look() {
 # offers and go through `presence away-time` or `presence obscured-lock`,
 # which save that one time and leave the walk-away lock on or off as it was.
 case ${1:-} in
-  "") setup_face ;;
+  "")
+    (( $# == 0 )) || usage
+    setup_face
+    ;;
   --add)
     (( $# <= 2 )) || usage
     add_look "${2:-}"

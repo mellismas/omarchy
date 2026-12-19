@@ -94,10 +94,15 @@ BarWidget {
       root.switching = false
       // A refused switch (the camera cannot hold secure mode, or has not
       // been checked since faceauth started) leaves the widget up and
-      // reads the state afresh; only a failed read hides it.
+      // reads the state afresh; only a failed read hides it. A switch the
+      // daemon takes changes the mode for every monitor's widget, so the
+      // refresh is relayed to all of them, as the IPC refresh is; a plain
+      // read relays nothing, so the relayed reads cannot loop.
       if (exitCode !== 0) {
         if (wasSwitch) root.refresh()
         else root.watching = false
+      } else if (wasSwitch) {
+        root.broadcast("refresh")
       }
     }
   }

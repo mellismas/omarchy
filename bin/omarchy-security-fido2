@@ -94,12 +94,21 @@ session   include system-auth'
 # With face set up, the key line is the face daemon's, and a key line it
 # cannot carry over exactly stops this setup before anything changes, as
 # it stops face setup (install/helpers/pam-stack.sh). Without face, stock
-# Omarchy's own rules stand.
+# Omarchy's own rules stand. A stack it cannot tell about (one that is not
+# a regular file, cannot be read, or has a continued line) stops it too.
 check_key_lines() {
-  local file problems
+  local file problems status
   for file in /etc/pam.d/sudo /etc/pam.d/polkit-1; do
-    pam_stack_has_line "$file" pam_faceauth consent || continue
+    status=0
+    pam_stack_has_line "$file" pam_faceauth consent || status=$?
+    (( status == 1 )) && continue
     if problems=$(pam_stack_key_problem "$file"); then
+      if (( status == 2 )); then
+        echo -e "\e[31m${file##*/} cannot be read as a stack this setup can change:\e[0m" >&2
+        printf '  %s\n' "$problems" >&2
+        echo "Make $file a regular file, readable, with no line continued by a backslash; then run this setup again." >&2
+        exit 2
+      fi
       echo -e "\e[31m${file##*/} has a FIDO2 line face authentication cannot take over:\e[0m" >&2
       printf '  %s\n' "$problems" >&2
       echo "Edit it in $file to Omarchy's own form (auth sufficient pam_u2f.so cue authfile=/etc/fido2/fido2, with only pinverification= and userverification= besides) and keep a single key line, or run Remove > Security > Fido2 first; then run this setup again." >&2
@@ -289,14 +298,18 @@ remove_fido2() {
   echo -e "\e[32mFIDO2 authentication has been completely removed.\e[0m"
 }
 
-case "${1:-}" in
---active)
+# No argument sets FIDO2 up; exactly one of --active and --disable does
+# that. Anything else, an empty argument included, is refused before
+# anything runs.
+case "$#:${1:-}" in
+1:--active)
   # With face set up, sudo's key line is the face service's key-fallback
-  # line rather than pam_u2f's (install/helpers/pam-stack.sh).
+  # line rather than pam_u2f's (install/helpers/pam-stack.sh). Exits 0 for
+  # active, 1 for not, and 2 for a stack it cannot tell about.
   pam_stack_has_fido2 /etc/pam.d/sudo
   ;;
---disable) remove_fido2 ;;
-"") setup_fido2 ;;
+1:--disable) remove_fido2 ;;
+0:) setup_fido2 ;;
 *)
   echo "Usage: omarchy-security-fido2 [--active|--disable]" >&2
   exit 2

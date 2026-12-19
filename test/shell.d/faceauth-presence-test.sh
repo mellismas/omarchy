@@ -96,3 +96,32 @@ const toggle = qml.match(/function toggle\(\) \{([\s\S]*?)\n  \}/)
 assert(toggle && /!root\.secure && !root\.secureAvailable\) return/.test(toggle[1]), 'a click never asks for secure where it is not available')
 assert(/IR light/.test(qml) && /secureAvailable \?/.test(qml), 'the tooltip and the menu say why secure is not available')
 JS
+
+# Regression (round 7, K-2): a switch the daemon takes changes the mode for
+# the widget on every monitor, so the exit relays a refresh to all of them,
+# as the IPC refresh does. A plain read never relays (no refresh loop), and
+# a refused switch reads afresh on its own screen only, as before.
+run_node_test <<'JS'
+const fs = require('fs')
+const qml = fs.readFileSync(path.join(root, 'shell/plugins/faceauth-presence/BarWidget.qml'), 'utf8')
+const exited = qml.match(/onExited: function\(exitCode\) \{([\s\S]*?)\n    \}/)
+assert(exited, 'the mode process has an exit handler')
+function exit(exitCode, switching) {
+  const calls = []
+  const widget = {
+    busy: true,
+    switching: switching,
+    watching: true,
+    refresh() { calls.push('refresh') },
+    broadcast(method) { calls.push('broadcast:' + method) },
+  }
+  new Function('root', 'watchdog', 'exitCode', exited[1])(widget, { stop() {} }, exitCode)
+  return { calls: calls.join(' '), widget: widget }
+}
+assertEqual(exit(0, true).calls, 'broadcast:refresh', 'a switch the daemon takes relays a refresh to the widget on every monitor')
+assertEqual(exit(0, false).calls, '', 'a plain read relays nothing, so a relayed refresh cannot loop')
+assertEqual(exit(1, true).calls, 'refresh', 'a refused switch reads afresh on its own screen only')
+const failedRead = exit(1, false)
+assert(failedRead.calls === '' && failedRead.widget.watching === false, 'a failed read relays nothing and hides the widget')
+JS
+pass "a switch the daemon takes refreshes the widget on every monitor"

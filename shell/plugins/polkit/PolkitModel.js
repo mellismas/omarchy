@@ -3,14 +3,35 @@ function promptLooksFingerprint(text) {
   return s.indexOf("finger") !== -1 || s.indexOf("fprint") !== -1 || s.indexOf("swipe") !== -1
 }
 
+// The lines of a PAM stack as Linux-PAM reads them: a carriage return at a
+// line's end dropped, everything after `#` a comment, and a line that then
+// ends in a backslash joined with the next.
+function pamLines(raw) {
+  var physical = String(raw || "").split("\n")
+  var lines = []
+  var joined = ""
+  for (var i = 0; i < physical.length; i++) {
+    var text = physical[i].replace(/\r$/, "").replace(/#.*$/, "").replace(/\s+$/, "")
+    if (text.slice(-1) === "\\") {
+      joined += text.slice(0, -1) + " "
+      continue
+    }
+    lines.push(joined + text)
+    joined = ""
+  }
+  if (joined) lines.push(joined)
+  return lines
+}
+
 // The words of a PAM auth line from its module field on (the module, then
 // its arguments), or none for any other line. A line is `[-]type control
-// module args`, the control one word or a bracketed group that can hold
-// spaces, and everything after `#` is a comment, so a module named in
-// another module's arguments is not on the line.
+// module args`, the type compared without case, the control one word or a
+// bracketed group that can hold spaces, and everything after `#` is a
+// comment, so a module named in another module's arguments is not on the
+// line.
 function pamAuthWords(rawLine) {
   var line = String(rawLine || "").replace(/#.*$/, "")
-  var match = line.match(/^\s*-?auth\s+(?:\[[^\]]*\]\s*|[^\s\[]\S*\s+)(\S[\s\S]*)?$/)
+  var match = line.match(/^\s*-?auth\s+(?:\[[^\]]*\]\s*|[^\s\[]\S*\s+)(\S[\s\S]*)?$/i)
   return match && match[1] ? match[1].split(/\s+/).filter(function(word) { return word !== "" }) : []
 }
 
@@ -26,7 +47,7 @@ function fingerprintConfiguredFromPamConfig(raw) {
   // Fingerprint is available whenever pam_fprintd appears anywhere in the auth
   // stack — it need not be the first module. A clamshell gate (pam_exec) may
   // legitimately precede it to skip fingerprint while the lid is closed.
-  var lines = String(raw || "").split("\n")
+  var lines = pamLines(raw)
   for (var i = 0; i < lines.length; i++) {
     if (pamModuleIs(pamAuthWords(lines[i])[0], "pam_fprintd.so")) return true
   }
@@ -38,7 +59,7 @@ function faceConsentConfiguredFromPamConfig(raw) {
   // window (omarchy.faceauth) as soon as polkit starts the PAM conversation.
   // The agent dialog would sit on top of it with exclusive keyboard focus, so
   // it stays hidden until PAM actually asks for a password.
-  var lines = String(raw || "").split("\n")
+  var lines = pamLines(raw)
   for (var i = 0; i < lines.length; i++) {
     var words = pamAuthWords(lines[i])
     if (pamModuleIs(words[0], "pam_faceauth.so") && words.indexOf("consent", 1) !== -1) return true

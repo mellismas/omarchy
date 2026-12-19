@@ -592,3 +592,21 @@ multiline_raw="/usr/bin/sh -c $multiline_script"
 multiline_shown="${multiline_raw:0:38} ... ${multiline_raw: -37}"
 [[ $(requester "$multiline_shown") == $'agy\tAntigravity\t1' ]] || fail "polkit still recognizes the agent behind a multi-line pkexec command"
 pass "polkit still recognizes the agent behind a multi-line pkexec command"
+
+# Regression (round 7, SX-1, X-13, SX-6): the agent reads the polkit stack
+# as Linux-PAM does: a module counts only on an auth line (the type without
+# case, one leading `-`), a line ending in a backslash goes on in the next,
+# and a line ending in a carriage return is read without it.
+run_node_test <<'JS'
+const polkit = requireFromRoot('shell/plugins/polkit/PolkitModel.js')
+const consent = 'auth [success=done auth_err=die default=ignore] pam_faceauth.so socket=/run/faceauth/sock consent'
+assert(!polkit.faceConsentConfiguredFromPamConfig('session required pam_faceauth.so socket=/run/faceauth/sock consent\n'), 'a pam_faceauth session line is not the face window')
+assert(!polkit.fingerprintConfiguredFromPamConfig('session sufficient pam_fprintd.so\n'), 'a pam_fprintd session line is not fingerprint')
+assert(polkit.faceConsentConfiguredFromPamConfig(consent.replace(/^auth/, '-AUTH') + '\n'), 'an -AUTH face line is the face window')
+assert(polkit.fingerprintConfiguredFromPamConfig('Auth sufficient pam_fprintd.so\n'), 'an Auth fingerprint line is fingerprint')
+assert(polkit.faceConsentConfiguredFromPamConfig(consent + '\r\nauth include system-auth\r\n'), 'a stack with CRLF line ends still reads its face line')
+assert(polkit.faceConsentConfiguredFromPamConfig('auth [success=done auth_err=die default=ignore] \\\n  pam_faceauth.so socket=/run/faceauth/sock consent\n'), 'a face line continued on the next line is the face window')
+assert(!polkit.faceConsentConfiguredFromPamConfig('auth required pam_exec.so quiet \\  \nauth sufficient pam_faceauth.so socket=/run/faceauth/sock consent\n'), 'a face module joined into a pam_exec line is only its argument')
+assert(!polkit.fingerprintConfiguredFromPamConfig('auth required pam_exec.so quiet \\\npam_fprintd.so\n'), 'a fingerprint module joined into a pam_exec line is only its argument')
+JS
+pass "the agent reads only auth lines, joins continued lines and drops carriage returns"

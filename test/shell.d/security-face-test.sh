@@ -1412,3 +1412,187 @@ mkdir -p "$sx_tmp"
   (( rc != 0 && rc != 124 )) || fail "pam_stack_u2f_extras refuses FIFO promptly without hanging (got $rc)"
 )
 pass "pam-stack matches only the PAM module field and refuses non-regular files promptly"
+
+# Regression (round 7, SX-1): Linux-PAM joins a line that ends in a
+# backslash with the next one, so a stack with such a line is one the
+# scripts cannot read line by line. Every mode refuses it (status 3, the
+# reason on stderr), pam_stack_landed refuses it, the key checks report it,
+# and pam_stack_has_line cannot tell (2). The conservative rule also counts
+# a backslash after a `#` and one followed by spaces or tabs.
+cont_tmp="$test_tmp/sx-cont"
+mkdir -p "$cont_tmp"
+(
+  source "$ROOT/install/helpers/pam-stack.sh"
+  face='auth      sufficient pam_faceauth.so socket=/run/faceauth/sock consent'
+  bad=""
+  i=0
+  for stack in \
+    $'auth required pam_exec.so quiet \\\nauth sufficient pam_u2f.so cue authfile=/etc/fido2/fido2\nauth include system-auth' \
+    $'auth required pam_exec.so quiet \\\n/usr/local/bin/x --module /usr/lib/security/pam_u2f.so\nauth include system-auth' \
+    $'auth sufficient \\\npam_u2f.so cue authfile=/etc/fido2/fido2\nauth include system-auth' \
+    $'auth required pam_exec.so quiet \\ \t\nauth sufficient pam_faceauth.so socket=/run/faceauth/sock consent\nauth include system-auth' \
+    $'auth required pam_unix.so # note \\\nauth sufficient pam_u2f.so cue authfile=/etc/fido2/fido2\nauth include system-auth'; do
+    i=$((i + 1))
+    p="$cont_tmp/stack$i"
+    printf '%s\n' "$stack" >"$p"
+    for mode in unfido2 unface face fido2; do
+      rc=0
+      err=$(pam_stack_render "$p" "$mode" "$face" 2>&1 >/dev/null) || rc=$?
+      (( rc == 3 )) && [[ -n $err ]] || bad+="render $mode stack$i rc=$rc; "
+    done
+    pam_stack_key_problem "$p" >/dev/null || bad+="key_problem stack$i reports nothing; "
+    ! pam_stack_u2f_extras "$p" >/dev/null || bad+="u2f_extras stack$i reads a key line; "
+    rc=0
+    pam_stack_has_line "$p" pam_u2f || rc=$?
+    (( rc == 2 )) || bad+="has_line stack$i rc=$rc; "
+  done
+  # What a line-by-line reading would have written, which pam_stack_landed
+  # accepted: the continuation dropped (unfido2, unface), or the face line
+  # put above a continued line (face).
+  exec_line='auth required pam_exec.so quiet \'
+  old=$(printf '%s\n%s\nauth include system-auth' "$exec_line" 'auth sufficient pam_u2f.so cue authfile=/etc/fido2/fido2')
+  ! pam_stack_landed unfido2 "" "$old" "$(printf '%s\nauth include system-auth' "$exec_line")" "$cont_tmp/sudo" || bad+="landed unfido2; "
+  old=$(printf '%s\n%s\nauth include system-auth' "$exec_line" "$face")
+  ! pam_stack_landed unface "" "$old" "$(printf '%s\nauth include system-auth' "$exec_line")" "$cont_tmp/sudo" || bad+="landed unface; "
+  old=$(printf '%s\nauth include system-auth' "$exec_line")
+  ! pam_stack_landed face "$face" "$old" "$(printf '%s\n%s\nauth include system-auth' "$face" "$exec_line")" "$cont_tmp/sudo" || bad+="landed face; "
+  [[ -z $bad ]] || fail "a stack with a line continued by a backslash is refused everywhere" "$bad"
+)
+pass "a stack with a line continued by a backslash is refused by every mode and check"
+
+# Regression (round 7, SX-1): a module counts only on an auth line (the
+# type compared without case, one leading `-` allowed). A session or
+# account line that runs pam_u2f or pam_faceauth is someone else's: the
+# removals keep it and pam_stack_has_line does not count it.
+(
+  source "$ROOT/install/helpers/pam-stack.sh"
+  face='auth      sufficient pam_faceauth.so socket=/run/faceauth/sock consent'
+  bad=""
+  p="$test_tmp/sx-type.pam"
+  for spec in \
+    'unfido2|pam_u2f|session sufficient pam_u2f.so' \
+    'unfido2|pam_u2f|account required pam_u2f.so cue authfile=/etc/fido2/fido2' \
+    'unface|pam_faceauth|session required pam_faceauth.so'; do
+    mode=${spec%%|*}
+    rest=${spec#*|}
+    mod=${rest%%|*}
+    other=${rest#*|}
+    printf '%s\nauth include system-auth\n' "$other" >"$p"
+    rc=0
+    new=$(pam_stack_render "$p" "$mode" "$face") || rc=$?
+    (( rc == 0 )) && grep -qxF "$other" <<<"$new" || bad+="render $mode drops '$other' (rc=$rc); "
+    pam_stack_landed "$mode" "$face" "$(<"$p")" "$(<"$p")" "$p" || bad+="landed $mode refuses '$other' kept; "
+    rc=0
+    pam_stack_has_line "$p" "$mod" || rc=$?
+    (( rc == 1 )) || bad+="has_line counts '$other' (rc=$rc); "
+  done
+  printf 'session sufficient pam_u2f.so\nauth include system-auth\n' >"$p"
+  ! pam_stack_has_fido2 "$p" || bad+="has_fido2 counts a session line; "
+  for line in '-AUTH sufficient pam_u2f.so cue authfile=/etc/fido2/fido2' 'Auth sufficient pam_u2f.so cue authfile=/etc/fido2/fido2'; do
+    printf '%s\nauth include system-auth\n' "$line" >"$p"
+    pam_stack_has_line "$p" pam_u2f || bad+="has_line misses '$line'; "
+  done
+  [[ -z $bad ]] || fail "only auth lines count for pam_u2f and pam_faceauth" "$bad"
+)
+pass "only auth lines count for pam_u2f and pam_faceauth, whatever the type's case"
+
+# Regression (round 7, SX-7): the key lane is written only when the checks
+# say for certain that no pam_u2f line reads the key outside the daemon. A
+# polkit-1 or sudo stack it cannot read (unreadable, a FIFO, a continued
+# line) writes nothing and fails with 2. pam_stack_has_line answers 0 for
+# found, 1 for absent (a missing file included) and 2 for cannot tell.
+(
+  source "$ROOT/install/helpers/pam-stack.sh"
+  writes="$test_tmp/sx7-writes"
+  pam_stack_write() { echo "write $1" >>"$writes"; }
+  pam_stack_remove_locked() { echo "remove $1" >>"$writes"; return 1; }
+  d="$test_tmp/sx7"
+  mkdir -p "$d"
+  bad=""
+  printf 'face\n' >"$d/lock-face"
+  printf '%s\nauth include system-auth\n' 'auth      sufficient pam_faceauth.so socket=/run/faceauth/sock key-fallback cue' >"$d/sudo"
+  u2f_stack=$'auth sufficient pam_u2f.so cue authfile=/etc/fido2/fido2\nauth include system-auth'
+  lane() {
+    : >"$writes"
+    rc=0
+    pam_stack_key_lane_locked "$d/lane" "$d/lock-face" "$d/sudo" "$d/polkit-1" 2>/dev/null || rc=$?
+    (( rc == 2 )) && [[ ! -s $writes ]] || bad+="$1: rc=$rc $(tr '\n' ' ' <"$writes"); "
+  }
+  has() {
+    rc=0
+    pam_stack_has_line "$2" pam_u2f 2>/dev/null || rc=$?
+    (( rc == $3 )) || bad+="has_line $1: rc=$rc, want $3; "
+  }
+  has missing "$d/none" 1
+  printf '%s\n' "$u2f_stack" >"$d/polkit-1"
+  chmod 000 "$d/polkit-1"
+  if [[ -r $d/polkit-1 ]]; then
+    echo "# an unreadable stack cannot be made while running as root; that case is skipped" >&2
+  else
+    lane "unreadable polkit-1"
+    has unreadable "$d/polkit-1" 2
+  fi
+  rm -f "$d/polkit-1"
+  mkfifo "$d/polkit-1"
+  lane "FIFO polkit-1"
+  has FIFO "$d/polkit-1" 2
+  rm -f "$d/polkit-1"
+  printf 'auth required pam_exec.so quiet \\\nauth sufficient pam_u2f.so cue authfile=/etc/fido2/fido2\nauth include system-auth\n' >"$d/polkit-1"
+  lane "continued polkit-1"
+  has continued "$d/polkit-1" 2
+  rm -f "$d/polkit-1"
+  printf 'auth include system-auth\n' >"$d/polkit-1"
+  mv "$d/sudo" "$d/sudo.real"
+  mkfifo "$d/sudo"
+  lane "FIFO sudo"
+  rm -f "$d/sudo"
+  mv "$d/sudo.real" "$d/sudo"
+  [[ -z $bad ]] || fail "the key lane is written only when every stack reads as safe" "$bad"
+)
+pass "the key lane is written only when every stack reads as safe, and fails with 2 otherwise"
+
+# Regression (round 7, SX-2): a polkit-1 that exists but is not a regular
+# file (a FIFO) is never taken for a missing one and written over: the
+# shared create refuses it with 2, and face and FIDO2 setup fail on it with
+# nothing written in its place.
+(
+  source "$ROOT/install/helpers/pam-stack.sh"
+  writes="$test_tmp/sx2-writes"
+  : >"$writes"
+  pam_stack_write() { echo "write $1" >>"$writes"; }
+  d="$test_tmp/sx2"
+  mkdir -p "$d"
+  mkfifo "$d/polkit-1"
+  rc=0
+  pam_stack_create_locked "$d/polkit-1" 'auth include system-auth' fido2 "" 2>/dev/null || rc=$?
+  (( rc == 2 )) && [[ ! -s $writes && -p $d/polkit-1 ]] || fail "pam_stack_create refuses a FIFO polkit-1 with 2 and writes nothing" "rc=$rc $(cat "$writes")"
+)
+rm -rf "$backups"; mkdir -p "$backups"
+rm -f "$pamd/polkit-1" "$pamd/omarchy-lock-face" "$pamd/omarchy-lock-fido2"
+mkfifo "$pamd/polkit-1"
+rc=0
+run_script "$setup" present ok match || rc=$?
+(( rc != 0 )) && [[ -p $pamd/polkit-1 ]] || fail "face setup fails on a FIFO polkit-1 and leaves it in place" "rc=$rc $(cat "$out")"
+grep -q 'polkit-1 could not be created as intended' "$out" || fail "face setup says polkit-1 could not be created" "$(cat "$out")"
+! grep -q '\.polkit-1\.omarchy\.' "$calls" || fail "face setup stages nothing for a FIFO polkit-1" "$(cat "$calls")"
+printf 'auth include system-auth\n' >"$pamd/sudo"
+rm -f "$pamd/omarchy-lock-face" "$pamd/omarchy-lock-fido2"
+rc=0
+run_fido2 || rc=$?
+(( rc != 0 )) && [[ -p $pamd/polkit-1 ]] || fail "FIDO2 setup fails on a FIFO polkit-1 and leaves it in place" "rc=$rc $(cat "$out")"
+grep -q 'polkit' "$out" || fail "FIDO2 setup names polkit-1" "$(cat "$out")"
+! grep -q '\.polkit-1\.omarchy\.' "$calls" || fail "FIDO2 setup stages nothing for a FIFO polkit-1" "$(cat "$calls")"
+rm -f "$pamd/polkit-1" "$pamd/omarchy-lock-face" "$pamd/omarchy-lock-fido2"
+rm -rf "$backups"; mkdir -p "$backups"
+printf 'auth include system-auth\n' >"$pamd/sudo"
+pass "a FIFO polkit-1 is refused, never written over, by the shared create and by face and FIDO2 setup"
+
+# Regression (round 7, SX-3): face setup runs bare; an empty first argument
+# followed by anything else is a usage error, refused before setup does
+# anything.
+rc=0
+run_script "$setup" present ok match "" --bogus || rc=$?
+(( rc != 0 )) || fail "face setup refuses an empty argument followed by --bogus" "$(cat "$out")"
+grep -q '^Usage: omarchy setup security face' "$out" || fail "face setup prints its usage for an empty argument followed by --bogus" "$(cat "$out")"
+[[ ! -s $calls ]] || fail "face setup does nothing for an empty argument followed by --bogus" "$(cat "$calls")"
+pass "face setup refuses an empty argument followed by another before doing anything"

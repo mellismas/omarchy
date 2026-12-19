@@ -306,3 +306,61 @@ done
 printf '%s\nauth include system-auth\n' 'auth sufficient /usr/lib/security/pam_u2f.so cue authfile=/etc/fido2/fido2' >"$pamd/sudo"
 invoke_active || fail "--active counts a pam_u2f module named by its path" "$(cat "$pamd/sudo")"
 pass "--active and --disable match only the PAM module field; --active counts a pam_u2f named by its path"
+
+# Regression (round 7, SX-3): the dispatcher takes no argument (setup) or
+# exactly one of --active and --disable. Anything else, an empty first
+# argument included, prints the usage and exits 2 before anything runs:
+# no sudo, no package change, the key file and the stack as they were.
+cat >"$stub_bin/omarchy-pkg-add" <<'SH'
+#!/bin/bash
+printf 'omarchy-pkg-add' >>"$TEST_LOG"
+printf '\t%s' "$@" >>"$TEST_LOG"
+printf '\n' >>"$TEST_LOG"
+exit 1
+SH
+chmod +x "$stub_bin/omarchy-pkg-add"
+printf '%s\nauth include system-auth\n' 'auth    sufficient pam_u2f.so cue authfile=/etc/fido2/fido2' >"$pamd/sudo"
+rm -rf "$authdir"
+mkdir -p "$authdir"
+printf 'tester:credential-handle,public-key,es256,+presence\n' >"$authdir/fido2"
+before_sudo=$(cat "$pamd/sudo")
+refuses() {
+  local rc=0 shown
+  shown=$(printf '%q ' "$@")
+  : >"$calls"
+  TEST_AUTHDIR="$authdir" TEST_LOCK_PAM="$lock_pam" TEST_PAMD="$pamd" TEST_LOG="$calls" \
+    OMARCHY_PATH="$omarchy_tree" XDG_RUNTIME_DIR="$test_tmp" PATH="$stub_bin:$ROOT/bin:$PATH" \
+    bash "$remove_copy" "$@" </dev/null >"$test_tmp/args.out" 2>&1 || rc=$?
+  (( rc == 2 )) || fail "omarchy-security-fido2 ${shown}exits 2" "rc=$rc $(cat "$test_tmp/args.out")"
+  grep -q '^Usage: omarchy-security-fido2' "$test_tmp/args.out" || fail "omarchy-security-fido2 ${shown}prints the usage" "$(cat "$test_tmp/args.out")"
+  [[ ! -s $calls ]] || fail "omarchy-security-fido2 ${shown}runs nothing" "$(cat "$calls")"
+  [[ -f $authdir/fido2 && $(cat "$pamd/sudo") == "$before_sudo" ]] || fail "omarchy-security-fido2 ${shown}changes nothing" "$(cat "$pamd/sudo")"
+}
+refuses --disable --bogus
+refuses --disable --help
+refuses --disable extra
+refuses --active extra
+refuses "" --bogus
+refuses ""
+refuses --bogus
+pass "omarchy-security-fido2 takes no argument or exactly one of --active and --disable, and refuses anything else before acting"
+
+# Regression (round 7, SX-1 and SX-7): --active answers 2 for a sudo stack
+# it cannot read (a continued line, a FIFO), and neither --active nor
+# --disable counts a pam_u2f line that is not an auth line.
+printf 'auth required pam_exec.so quiet \\\nauth sufficient pam_u2f.so cue authfile=/etc/fido2/fido2\nauth include system-auth\n' >"$pamd/sudo"
+rc=0
+invoke_active 2>/dev/null || rc=$?
+(( rc == 2 )) || fail "--active answers 2 for a sudo stack with a continued line" "rc=$rc"
+rm -f "$pamd/sudo"
+mkfifo "$pamd/sudo"
+rc=0
+invoke_active 2>/dev/null || rc=$?
+(( rc == 2 )) || fail "--active answers 2 for a sudo stack that is a FIFO" "rc=$rc"
+rm -f "$pamd/sudo"
+session_line='session sufficient pam_u2f.so cue authfile=/etc/fido2/fido2'
+printf '%s\nauth include system-auth\n' "$session_line" >"$pamd/sudo"
+! invoke_active || fail "--active does not count a pam_u2f session line"
+invoke_remove
+grep -qxF "$session_line" "$pamd/sudo" || fail "--disable keeps a pam_u2f session line" "$(cat "$pamd/sudo")"
+pass "--active answers 2 for a stack it cannot read, and only auth lines count for --active and --disable"
