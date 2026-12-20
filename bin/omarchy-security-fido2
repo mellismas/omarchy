@@ -91,19 +91,37 @@ account   include system-auth
 password  include system-auth
 session   include system-auth'
 
-# With face set up, the key line is the face daemon's, and a key line it
-# cannot carry over exactly stops this setup before anything changes, as
-# it stops face setup (install/helpers/pam-stack.sh). Without face, stock
-# Omarchy's own rules stand. A stack it cannot tell about (one that is not
-# a regular file, cannot be read, or has a continued line, or includes one
-# such) stops it too. Every stack either file includes is checked for both
-# files before either is changed: one it cannot read, or one with a
-# pam_faceauth or pam_u2f line of its own, which no edit here would see or
-# change (install/helpers/pam-stack.sh), stops setup before anything is
-# written, not between sudo and polkit-1.
+# Every check this setup makes of the stacks, run before anything is
+# installed, registered or written (setup_fido2), and again right before
+# the stacks are written (setup_pam_config). First the allowlist
+# (pam_stack_check in install/helpers/pam-stack.sh): sudo, polkit-1, and
+# every stack either includes, must be plain lines libpam and these edits
+# read alike; where polkit has no file of its own, the stack setup would
+# create is checked the same way, with the stacks it would include. Then
+# no stack either includes may hold a pam_faceauth or pam_u2f line, which
+# no edit here would see or change. Then, with face set up, the key line
+# must be one the face daemon's key-fallback line can carry over exactly,
+# as face setup requires; without face, stock Omarchy's own rules stand.
+# Any of these stops setup with status 2, with the stack named, before
+# anything changes.
 check_key_lines() {
   local file problems status
   for file in /etc/pam.d/sudo /etc/pam.d/polkit-1; do
+    if [[ $file == */polkit-1 && ! -e $file && ! -L $file ]]; then
+      if problems=$(pam_stack_new_problem "$file" "$fido2_polkit_stack"); then
+        echo -e "\e[31mpolkit-1 cannot be created by this setup: a stack it would include cannot be read as libpam reads it, or holds a pam_faceauth or pam_u2f line:\e[0m" >&2
+        printf '  %s\n' "$problems" >&2
+        echo "Make each stack it would include (system-auth) a readable regular file of plain lines, with no pam_faceauth or pam_u2f line; then run this setup again." >&2
+        exit 2
+      fi
+      continue
+    fi
+    if ! problems=$(pam_stack_check "$file" 2>&1); then
+      echo -e "\e[31m${file##*/}, or a stack it includes, is not one this setup can read as libpam reads it:\e[0m" >&2
+      printf '  %s\n' "$problems" >&2
+      echo "Keep every line of $file, and of each stack it includes, to the plain forms: no backslash, no bracket outside one [code=action ...] control, no # partway through a line, and includes by bare name or absolute path of a readable regular file, with no loop; then run this setup again." >&2
+      exit 2
+    fi
     if problems=$(pam_stack_included_problem "$file"); then
       echo -e "\e[31m${file##*/}, or a stack it includes, cannot be changed by this setup:\e[0m" >&2
       printf '  %s\n' "$problems" >&2
@@ -158,6 +176,10 @@ setup_pam_config() {
 
 setup_fido2() {
   echo -e "\e[32mSetting up FIDO2 device for authentication.\n\e[0m"
+
+  # Every stack check first: nothing is installed, registered or written
+  # for stacks this setup would then refuse to change.
+  check_key_lines
 
   # Install required packages
   echo "Installing required packages..."
@@ -296,14 +318,24 @@ remove_pam_config() {
 }
 
 # Removal changes sudo's and polkit's own stacks, never one they include:
-# an included stack serves every service that includes it. A FIDO2 line in
-# such a stack (which --active counts), any other line of a module these
-# edits manage there, or an included stack it cannot read, stops removal
-# before anything changes, with the stack named, so --disable never says
-# FIDO2 is gone while --active still finds it.
+# an included stack serves every service that includes it. Both stacks
+# are checked in full before either changes: each must pass the allowlist
+# (pam_stack_check in install/helpers/pam-stack.sh) with every stack it
+# includes, and no stack either includes may hold a FIDO2 line (which
+# --active counts) or any other line of a module these edits manage.
+# Anything else stops removal before anything changes, with the stack
+# named, so --disable never writes sudo and then stops at polkit-1, and
+# never says FIDO2 is gone while --active still finds it.
 check_included_key_lines() {
   local file problem
   for file in /etc/pam.d/sudo /etc/pam.d/polkit-1; do
+    [[ $file == */polkit-1 && ! -e $file && ! -L $file ]] && continue
+    if ! problem=$(pam_stack_check "$file" 2>&1); then
+      echo -e "\e[31mFIDO2 authentication was not removed: ${file##*/}, or a stack it includes, is not one removal can read as libpam reads it.\e[0m" >&2
+      printf '  %s\n' "$problem" >&2
+      echo "Keep every line of it to the plain forms (no backslash, no bracket outside one [code=action ...] control, no # partway through a line, includes of readable regular files with no loop); then run this again." >&2
+      exit 1
+    fi
     if problem=$(pam_stack_included_problem "$file"); then
       echo -e "\e[31mFIDO2 authentication was not removed: ${file##*/} includes a stack removal does not change.\e[0m" >&2
       printf '  %s\n' "$problem" >&2

@@ -413,3 +413,37 @@ done
 rm -f "$pamd/shared"
 printf 'auth include system-auth\n' >"$pamd/sudo"
 pass "--disable refuses, naming the stack, while sudo includes a stack with a FIDO2 line, so --active and --disable agree"
+
+# Regression (round 10, 8-X-15): --disable checks sudo and polkit-1 in full
+# before writing either. With a valid sudo holding our FIDO2 line and a
+# polkit-1 holding a bracketed include or a NUL byte, it stops with 1 and
+# writes nothing: not sudo, no key file removed, no package dropped.
+cat >"$stub_bin/omarchy-pkg-drop" <<'SH'
+#!/bin/bash
+printf 'omarchy-pkg-drop\t%s\n' "$*" >>"$TEST_LOG"
+SH
+chmod +x "$stub_bin/omarchy-pkg-drop"
+for kind in bracket nul; do
+  rm -rf "$authdir"
+  mkdir -p "$authdir"
+  printf 'tester:credential-handle,public-key,es256,+presence\n' >"$authdir/fido2"
+  printf 'auth    sufficient pam_u2f.so cue authfile=/etc/fido2/fido2\nauth include system-auth\n' >"$pamd/sudo"
+  if [[ $kind == bracket ]]; then
+    printf 'auth      sufficient pam_u2f.so cue authfile=/etc/fido2/fido2\nauth [include] system-auth\n' >"$pamd/polkit-1"
+  else
+    printf 'auth      sufficient pam_u2f.so cue authfile=/etc/fido2/fido2\nauth required pam_unix.so\0x\nauth include system-auth\n' >"$pamd/polkit-1"
+  fi
+  before_sudo=$(cat "$pamd/sudo"); before_polkit=$(md5sum <"$pamd/polkit-1")
+  : >"$calls"
+  rc=0
+  TEST_AUTHDIR="$authdir" TEST_LOCK_PAM="$lock_pam" TEST_PAMD="$pamd" TEST_LOG="$calls" \
+    OMARCHY_PATH="$omarchy_tree" XDG_RUNTIME_DIR="$test_tmp" PATH="$stub_bin:$ROOT/bin:$PATH" \
+    bash "$remove_copy" --disable </dev/null >"$test_tmp/r10.out" 2>&1 || rc=$?
+  (( rc == 1 )) || fail "--disable stops with 1 on a polkit-1 with a $kind" "rc=$rc $(cat "$test_tmp/r10.out")"
+  grep -q "$pamd/polkit-1" "$test_tmp/r10.out" || fail "--disable names polkit-1 ($kind)" "$(cat "$test_tmp/r10.out")"
+  [[ $(cat "$pamd/sudo") == "$before_sudo" && $(md5sum <"$pamd/polkit-1") == "$before_polkit" && -f $authdir/fido2 ]] || fail "--disable writes neither stack and keeps the key file ($kind)" "$(cat "$calls")"
+  [[ ! -s $calls ]] || fail "--disable runs nothing privileged and drops no package ($kind)" "$(cat "$calls")"
+done
+rm -f "$pamd/polkit-1"
+printf 'auth include system-auth\n' >"$pamd/sudo"
+pass "--disable checks both stacks in full before writing either, and stops with nothing written"

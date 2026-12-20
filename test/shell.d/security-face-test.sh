@@ -975,8 +975,8 @@ pass "the lock file is made root:wheel 0640 whatever the umask and checked on ev
   rc=0; pam_stack_create "$pamd/polkit-1" "not this" face "$pam_example_polkit" || rc=$?
   (( rc == 0 )) && [[ $(cat "$pamd/polkit-1") == "$pam_example_polkit"$'\n#%PAM-1.0\nauth       include      system-auth' ]] || { cat "$pamd/polkit-1"; exit 1; }
   rm -f "$pamd/polkit-1"
-  pam_stack_create "$pamd/polkit-1" "made whole" face "$pam_example_polkit"
-  [[ $(cat "$pamd/polkit-1") == "made whole" ]] || exit 1
+  pam_stack_create "$pamd/polkit-1" $'#%PAM-1.0\nauth include system-auth' face "$pam_example_polkit"
+  [[ $(cat "$pamd/polkit-1") == $'#%PAM-1.0\nauth include system-auth' ]] || exit 1
   rm -f "$pamd/polkit-1"
 ) >"$out" 2>&1 || fail "face lines come out whole, and a stack that appears meanwhile is edited, not replaced" "$(cat "$out")"
 [[ -z $(ls -A "$pamd" | grep '\.omarchy\.') ]] || fail "no stage is left behind" "$(ls -A "$pamd")"
@@ -1628,7 +1628,7 @@ mkfifo "$pamd/polkit-1"
 rc=0
 run_script "$setup" present ok match || rc=$?
 (( rc != 0 )) && [[ -p $pamd/polkit-1 ]] || fail "face setup fails on a FIFO polkit-1 and leaves it in place" "rc=$rc $(cat "$out")"
-grep -q 'polkit-1 could not be created as intended' "$out" || fail "face setup says polkit-1 could not be created" "$(cat "$out")"
+grep -q 'polkit-1 (not a regular file)' "$out" || fail "face setup says polkit-1 is not a regular file it can read (round 10: before anything is installed)" "$(cat "$out")"
 ! grep -q '\.polkit-1\.omarchy\.' "$calls" || fail "face setup stages nothing for a FIFO polkit-1" "$(cat "$calls")"
 printf 'auth include system-auth\n' >"$pamd/sudo"
 rm -f "$pamd/omarchy-lock-face" "$pamd/omarchy-lock-fido2"
@@ -1728,8 +1728,8 @@ PAM
   printf 'auth required pam_unix.so\n' >"$d/deep21"
   has "include past the depth cap" "$d/deep1" pam_u2f "" 2
   # `@include` is Debian's: Arch's libpam reads it as a bad type, never an
-  # include, so it is not followed (common-auth is not even there).
-  printf '@include common-auth\nauth include system-auth\n' >"$d/case"; has "@include" "$d/case" pam_u2f "" 1
+  # include, and it is off the allowlist (round 10), so it cannot tell.
+  printf '@include common-auth\nauth include system-auth\n' >"$d/case"; has "@include" "$d/case" pam_u2f "" 2
   # A bare name is looked up in the config directory (the top stack's), as
   # libpam does, even from a stack included by its absolute path.
   mkdir -p "$d/elsewhere"
@@ -1790,7 +1790,7 @@ pass "pam_stack_has_line follows auth includes and substacks, and cannot tell wh
   row '[key-fallback]' 'auth sufficient pam_faceauth.so socket=/run/faceauth/sock [key-fallback]' pam_faceauth key-fallback 2
   row 'a key=value control' 'auth [success=1 default=bad] pam_unix.so try_first_pass' pam_unix "" 0
   row 'a plain line' 'auth optional pam_exec.so quiet /usr/bin/true' pam_exec "" 0
-  row 'brackets in a session line' 'session optional pam_exec.so [a b]\nauth optional pam_exec.so quiet' pam_exec "" 0
+  row 'brackets in a session line' 'session optional pam_exec.so [a b]\nauth optional pam_exec.so quiet' pam_exec "" 2
 
   line='auth      sufficient pam_faceauth.so socket=/run/faceauth/sock consent'
   for text in '[auth] sufficient pam_u2f.so cue authfile=/etc/fido2/fido2' 'auth sufficient [pam_u2f.so] cue' 'auth sufficient pam_u2f.so cue authfile=/etc/fido2/fido2\0x' 'auth [include] u2f'; do
@@ -1873,7 +1873,9 @@ for child in 'auth sufficient pam_u2f.so cue authfile=/etc/fido2/fido2' absent; 
   printf 'auth include child\nauth include system-auth\n' >"$pamd/sudo"
   rc=0; keep_pam=1 run_script "$setup" present ok match || rc=$?
   (( rc == 2 )) || fail "face setup stops with 2 when sudo includes '$child'" "rc=$rc $(cat "$out")"
-  grep -q 'cannot be changed by this setup' "$out" && grep -q "$pamd/child" "$out" || fail "face setup names the included stack" "$(cat "$out")"
+  # Round 10: a missing child is now a stack off the allowlist, refused by
+  # pam_stack_check with its own message, before the include check runs.
+  grep -q 'cannot be changed by this setup\|is not one this setup can read as libpam reads it' "$out" && grep -q "$pamd/child" "$out" || fail "face setup names the included stack" "$(cat "$out")"
   ! grep -q 'omarchy-pkg-add\|sudo.*install' "$calls" || fail "face setup installs and writes nothing for an include it cannot change around" "$(cat "$calls")"
   [[ $(cat "$pamd/sudo") == $'auth include child\nauth include system-auth' && ! -e $pamd/polkit-1 ]] || fail "face setup leaves the stacks as they were" "$(cat "$pamd/sudo")"
 done
@@ -1887,3 +1889,334 @@ grep -q "$pamd/child" "$out" || fail "face removal names the included stack" "$(
 rm -f "$pamd/child"
 printf 'auth include system-auth\n' >"$pamd/sudo"
 pass "face setup and removal check every included stack before changing anything"
+
+# Regression (round 10, Mike's allowlist): an edit reads a stack only when
+# every line of it, and of every stack it includes, fits a short allowlist
+# of plain forms (pam_stack_check). Stock Arch stacks (test/shell.d/pam-stack,
+# copied from pambase, polkit and sudo) and FaceAuth's own lines pass;
+# anything else is refused with the stack and the line named, and then
+# every check cannot tell (2) and every edit refuses and writes nothing.
+(
+  source "$ROOT/install/helpers/pam-stack.sh"
+  d="$test_tmp/r10-allow"
+  mkdir -p "$d"
+  writes="$d/writes"
+  : >"$writes"
+  pam_stack_write() { echo "write $1" >>"$writes"; }
+  bad=""
+  cp "$SHELL_TEST_DIR/pam-stack/system-auth" "$SHELL_TEST_DIR/pam-stack/polkit-1" "$SHELL_TEST_DIR/pam-stack/sudo" "$d/"
+  for f in system-auth polkit-1 sudo; do
+    pam_stack_check "$d/$f" 2>"$d/err" || bad+="stock $f refused: $(cat "$d/err"); "
+  done
+  face_polkit='auth      [success=done auth_err=die default=ignore] pam_faceauth.so socket=/run/faceauth/sock consent'
+  for top in \
+    "#%PAM-1.0\n$face_polkit\nauth       include      system-auth\naccount    include      system-auth\npassword   include      system-auth\nsession    include      system-auth" \
+    "auth      sufficient pam_faceauth.so socket=/run/faceauth/sock consent\nauth      sufficient pam_faceauth.so socket=/run/faceauth/sock key-fallback cue\n#%PAM-1.0\nauth\t\tinclude\t\tsystem-auth" \
+    "auth    sufficient pam_u2f.so cue authfile=/etc/fido2/fido2\nauth include system-auth" \
+    "auth [success=1\tdefault=ignore] pam_exec.so quiet /usr/bin/omarchy-hw-laptop-closed\nauth sufficient pam_fprintd.so\n  # an indented comment, [brackets] in it\n\n-AUTH Sufficient pam_unix.so\nauth INCLUDE system-auth\nauth Substack $d/system-auth\nauth [ignore=ignore abort=reset new_authtok_reqd=999999999] pam_permit.so"; do
+    printf '%b\n' "$top" >"$d/top"
+    pam_stack_check "$d/top" 2>"$d/err" || bad+="allowed form refused: $(cat "$d/err"); "
+  done
+  refuse() {
+    local name=$1 rc=0 where=${3:-$d/top}
+    pam_stack_check "$d/top" 2>"$d/err" || rc=$?
+    (( rc != 0 )) && grep -qF "$where (" "$d/err" || bad+="$name: check rc=$rc '$(cat "$d/err")'; "
+    rc=0; pam_stack_has_line "$d/top" pam_unix || rc=$?
+    (( rc == 2 )) || bad+="$name: has_line rc=$rc; "
+    for mode in face fido2 unfido2 unface; do
+      rc=0; pam_stack_render "$d/top" "$mode" "$face_polkit" >/dev/null 2>&1 || rc=$?
+      (( rc != 0 )) || bad+="$name: render $mode accepted; "
+    done
+    rc=0; pam_stack_place_locked "$d/top" face "$face_polkit" 2>/dev/null || rc=$?
+    (( rc == 2 )) || bad+="$name: place rc=$rc; "
+    if [[ $2 != nul ]]; then
+      old=$(<"$d/top")
+      rc=0; pam_stack_landed face "$face_polkit" "$old" "$face_polkit"$'\n'"$old" "$d/top" || rc=$?
+      (( rc != 0 )) || bad+="$name: landed accepted; "
+    fi
+  }
+  while IFS='|' read -r name text; do
+    [[ -n $name ]] || continue
+    printf '%b\nauth required pam_unix.so\n' "$text" >"$d/top"
+    refuse "$name" line
+    grep -qF "$d/top (line 1:" "$d/err" || bad+="$name: line not named '$(cat "$d/err")'; "
+  done <<'CASES'
+bracket in the type|[auth] required pam_unix.so
+bracket in the module|auth required [pam_unix.so]
+bracket in an argument|auth required pam_unix.so [arg]
+stray ] in an argument|auth required pam_unix.so arg]
+escaped ] (SC-1)|auth [success=ok\\] pam_u2f.so cue authfile=/etc/fido2/fido2
+line continued|auth required pam_exec.so quiet \\
+backslash in an argument|auth required pam_exec.so /usr/bin/a\\ b
+backslash in a comment|# a comment \\
+nested brackets|auth [[success=ok]] pam_unix.so
+bracket inside brackets|auth [success=ok [default=bad]] pam_unix.so
+stray [|auth [success=ok pam_unix.so
+stray ] as the control|auth success=ok] pam_unix.so
+# inside brackets|auth [success=ok#] pam_unix.so
+# partway through|auth required pam_unix.so # note
+unknown return code|auth [succes=ok] pam_unix.so
+return code in capitals|auth [SUCCESS=ok] pam_unix.so
+unknown action|auth [success=okay] pam_unix.so
+zero jump|auth [success=0] pam_unix.so
+word with no action|auth [success] pam_unix.so
+empty brackets|auth [] pam_unix.so
+space inside the bracket|auth [ success=ok] pam_unix.so
+two spaces between words|auth [success=ok  default=bad] pam_unix.so
+carriage return|auth required pam_unix.so\r
+control character|auth required pam_unix.so\001
+@include|@include common-auth
+nameless include|auth include
+nameless substack|auth substack
+nameless INCLUDE|auth INCLUDE
+include by a relative path|auth include ./system-auth
+no control|auth
+no module|auth required
+unknown type|authx required pam_unix.so
+unknown control|auth requisitex pam_unix.so
+CASES
+  printf 'auth required pam_unix.so\0suffix\nauth include system-auth\n' >"$d/top"
+  refuse "NUL byte" nul
+  # Includes: loops by every spelling, a self-include, targets that are
+  # missing or not regular files, an included stack off the allowlist,
+  # and depth past libpam's (16 stacks, the top one counted). A refusal
+  # names the stack as the include spells it, where the third field says.
+  ln -sf top "$d/top-link"
+  mkdir -p "$d/dir"
+  rm -f "$d/fifo"; mkfifo "$d/fifo"
+  printf '[auth] sufficient pam_u2f.so cue\n' >"$d/odd-child"
+  printf 'auth required pam_unix.so\0x\n' >"$d/nul-child"
+  printf 'auth include top\n' >"$d/back"
+  while IFS='|' read -r name text where; do
+    [[ -n $name ]] || continue
+    printf '%b\nauth required pam_unix.so\n' "$text" >"$d/top"
+    refuse "$name" include "${where:+$d/$where}"
+  done <<CASES
+include self|auth include top
+substack self|auth substack top
+INCLUDE self|AUTH INCLUDE top
+self by its absolute path|auth include $d/top
+self by a dotted absolute path|auth include $d/./top|./top
+self through a link|auth include top-link|top-link
+loop through another stack (SX-10)|auth include back
+account include loop|account include back
+missing include|auth include absent|absent
+FIFO include|auth include fifo|fifo
+directory include|auth include dir|dir
+included stack off the allowlist|auth include odd-child|odd-child
+included stack with a NUL|auth substack nul-child|nul-child
+CASES
+  for i in $(seq 1 17); do printf 'auth include c%d\n' $((i + 1)) >"$d/c$i"; done
+  printf 'auth required pam_permit.so\n' >"$d/c18"
+  pam_stack_check "$d/c3" 2>"$d/err" || bad+="16 stacks deep refused: $(cat "$d/err"); "
+  rc=0; pam_stack_check "$d/c2" 2>"$d/err" || rc=$?
+  (( rc != 0 )) && grep -q 'deeper than' "$d/err" || bad+="17 stacks deep rc=$rc; "
+  printf 'auth include c11\nauth include c2\n' >"$d/top"
+  rc=0; pam_stack_check "$d/top" 2>/dev/null || rc=$?
+  (( rc != 0 )) || bad+="a stack reached again deeper than the limit passed; "
+  [[ ! -s $writes ]] || bad+="a refused stack was written: $(cat "$writes"); "
+  [[ -z $bad ]] || fail "the allowlist passes stock and FaceAuth stacks and refuses everything else, naming the stack and line" "$bad"
+)
+pass "the allowlist passes stock and FaceAuth stacks and refuses everything else, naming the stack and line"
+
+# Regression (round 10, SX-10, SC-1): the seats' inputs that a check
+# answered "cannot tell" for while the edit went ahead. A loop back to the
+# top stack, a self-include by any spelling and a nameless include each
+# now fail has_line (2), the included-problem check (0), render and
+# landed, and nothing is written. SC-1's escaped bracket, which libpam
+# 1.7.3 fails, is refused instead of read as a pam_u2f line.
+(
+  source "$ROOT/install/helpers/pam-stack.sh"
+  d="$test_tmp/r10-sx10"
+  mkdir -p "$d"
+  cp "$test_tmp/system-auth" "$d/system-auth"
+  writes="$d/writes"
+  : >"$writes"
+  pam_stack_write() { echo "write $1" >>"$writes"; }
+  bad=""
+  line='auth sufficient pam_faceauth.so socket=/run/faceauth/sock consent'
+  for scenario in 'include self' 'substack self' 'INCLUDE self' "include $d/self" 'include' 'substack' 'include other'; do
+    printf 'auth %s\nauth required pam_unix.so\n' "$scenario" >"$d/self"
+    printf 'auth include self\n' >"$d/other"
+    rc_has=0; pam_stack_has_line "$d/self" pam_u2f || rc_has=$?
+    rc_guard=0; pam_stack_included_problem "$d/self" >/dev/null || rc_guard=$?
+    rc_render=0; pam_stack_render "$d/self" face "$line" >/dev/null 2>&1 || rc_render=$?
+    rc_place=0; pam_stack_place_locked "$d/self" face "$line" 2>/dev/null || rc_place=$?
+    old=$(<"$d/self")
+    rc_landed=0; pam_stack_landed face "$line" "$old" "$line"$'\n'"$old" "$d/self" || rc_landed=$?
+    (( rc_has == 2 && rc_guard == 0 && rc_render != 0 && rc_place == 2 && rc_landed != 0 )) ||
+      bad+="'$scenario': has=$rc_has guard=$rc_guard render=$rc_render place=$rc_place landed=$rc_landed; "
+  done
+  printf '%s\n%s\n' 'auth [success=ok\] pam_u2f.so cue authfile=/etc/fido2/fido2' 'auth include system-auth' >"$d/sudo"
+  old=$(<"$d/sudo")
+  rc=0; pam_stack_has_line "$d/sudo" pam_u2f || rc=$?
+  (( rc == 2 )) || bad+="SC-1 has_line rc=$rc; "
+  rc=0; new=$(pam_stack_render "$d/sudo" unfido2 "" 2>/dev/null) || rc=$?
+  (( rc != 0 )) || bad+="SC-1 render unfido2 stripped the line; "
+  rc=0; pam_stack_landed unfido2 "" "$old" 'auth include system-auth' "$d/sudo" || rc=$?
+  (( rc != 0 )) || bad+="SC-1 landed accepted the strip; "
+  [[ ! -s $writes ]] || bad+="written: $(cat "$writes"); "
+  [[ -z $bad ]] || fail "loops, self-includes, nameless includes and SC-1's escaped bracket are refused by every check, and nothing is written" "$bad"
+)
+pass "loops, self-includes, nameless includes and SC-1's escaped bracket are refused by every check, and nothing is written"
+
+# Regression (round 10, SX-10): a new polkit-1 runs the stack it includes
+# (system-auth), so creating one checks that stack the way an edit checks
+# what it includes: missing, off the allowlist or holding a pam_u2f line
+# refuses, before anything is written. Face setup stops on it before
+# anything is installed, and again right before the stacks are written,
+# so a system-auth that changes during enrollment still stops it there;
+# face setup's own creation checks once more under the lock.
+(
+  source "$ROOT/install/helpers/pam-stack.sh"
+  d="$test_tmp/r10-create"
+  mkdir -p "$d"
+  writes="$d/writes"
+  pam_stack_write() { echo "write $1" >>"$writes"; }
+  bad=""
+  for sa in missing u2f odd; do
+    rm -f "$d/system-auth" "$d/polkit-1"
+    case $sa in
+      u2f) printf 'auth sufficient pam_u2f.so cue\nauth required pam_unix.so\n' >"$d/system-auth" ;;
+      odd) printf 'auth [success=ok\\] pam_unix.so\n' >"$d/system-auth" ;;
+    esac
+    : >"$writes"
+    rc=0; pam_stack_create_locked "$d/polkit-1" $'auth sufficient pam_u2f.so cue authfile=/etc/fido2/fido2\nauth include system-auth' fido2 "" 2>"$d/err" || rc=$?
+    (( rc == 2 )) && [[ ! -s $writes && ! -e $d/polkit-1 ]] && grep -q "$d/system-auth" "$d/err" || bad+="create over $sa system-auth: rc=$rc $(cat "$writes" "$d/err"); "
+  done
+  cp "$SHELL_TEST_DIR/pam-stack/system-auth" "$d/system-auth"
+  : >"$writes"
+  rc=0; pam_stack_create_locked "$d/polkit-1" $'auth include system-auth' fido2 "" || rc=$?
+  (( rc == 0 )) && grep -qx "write $d/polkit-1" "$writes" || bad+="create over stock system-auth: rc=$rc $(cat "$writes"); "
+  [[ -z $bad ]] || fail "a new polkit-1 is created only over a system-auth that passes the same checks as an edit" "$bad"
+)
+for sa in missing u2f odd; do
+  rm -f "$pamd/polkit-1" "$pamd/omarchy-lock-face"
+  rm -rf "$backups"; mkdir -p "$backups"
+  mv "$pamd/system-auth" "$pamd/system-auth.keep"
+  case $sa in
+    u2f) printf 'auth sufficient pam_u2f.so cue\nauth required pam_unix.so\n' >"$pamd/system-auth" ;;
+    odd) printf 'auth required pam_unix.so # trailing\n' >"$pamd/system-auth" ;;
+  esac
+  printf 'auth required pam_unix.so\n' >"$pamd/sudo"
+  rc=0; keep_pam=1 run_script "$setup" present ok match || rc=$?
+  [[ -s $calls ]] && saw="$(cat "$calls")" || saw=""
+  rm -f "$pamd/system-auth"; mv "$pamd/system-auth.keep" "$pamd/system-auth"
+  (( rc == 2 )) || fail "face setup stops with 2 when the polkit-1 it would create includes a $sa system-auth" "rc=$rc $(cat "$out")"
+  [[ -z $saw ]] || fail "face setup installs, enrolls and writes nothing first ($sa system-auth)" "$saw"
+  grep -q 'polkit-1 cannot be created by this setup' "$out" && grep -q "$pamd/system-auth" "$out" || fail "face setup names system-auth ($sa)" "$(cat "$out")"
+  [[ ! -e $pamd/polkit-1 && $(cat "$pamd/sudo") == 'auth required pam_unix.so' ]] || fail "face setup leaves the stacks as they were ($sa)"
+done
+# system-auth goes while enrollment runs: the second check, right before
+# the stacks are written, stops setup with nothing written.
+cp "$stub_bin/faceauth" "$test_tmp/faceauth-real"
+cat >"$stub_bin/faceauth" <<SH
+#!/bin/bash
+[[ \${1:-} == enroll ]] && rm -f "\$TEST_PAMD/system-auth"
+exec "$test_tmp/faceauth-real" "\$@"
+SH
+cp "$pamd/system-auth" "$test_tmp/system-auth.keep"
+rm -f "$pamd/polkit-1" "$pamd/omarchy-lock-face"
+rc=0; run_script "$setup" present ok match || rc=$?
+cp "$test_tmp/faceauth-real" "$stub_bin/faceauth"
+cp "$test_tmp/system-auth.keep" "$pamd/system-auth"
+(( rc == 2 )) && grep -q $'^faceauth\tenroll' "$calls" || fail "face setup checks the stacks again right before writing them" "rc=$rc $(cat "$out")"
+! grep -q '\.sudo\.omarchy\.\|\.polkit-1\.omarchy\.\|omarchy-lock-face' "$calls" && [[ ! -e $pamd/polkit-1 && $(cat "$pamd/sudo") == 'auth include system-auth' ]] || fail "nothing is written when the second check fails" "$(cat "$calls")"
+# Face setup's own creation, under the lock, checks once more.
+(
+  export TEST_LOG="$calls" TEST_PAMD="$pamd" TEST_BACKUPS="$backups" TEST_STORE="$store"
+  export OMARCHY_PATH="$omarchy_tree" XDG_RUNTIME_DIR="$test_tmp" PATH="$stub_bin:$PATH"
+  source "$omarchy_tree/install/helpers/pam-stack.sh"
+  eval "$(sed -n -e '/^marker_dir=/p' -e '/^created_marker=/p' -e '/^polkit_face_line=/p' "$setup_copy")"
+  eval "$(sed -n '/^polkit_stack="/,/"$/p' "$setup_copy")"
+  eval "$(sed -n '/^create_polkit_locked() {$/,/^}$/p' "$setup_copy")"
+  rm -f "$pamd/polkit-1"; rm -rf "$backups"; mkdir -p "$backups"
+  mv "$pamd/system-auth" "$test_tmp/system-auth.away"
+  : >"$calls"
+  rc=0; create_polkit_locked 2>/dev/null || rc=$?
+  mv "$test_tmp/system-auth.away" "$pamd/system-auth"
+  (( rc == 2 )) && [[ ! -e $pamd/polkit-1 && ! -e $backups/polkit-1.created-by-faceauth ]] && ! grep -q 'install\|mktemp\|cp' "$calls" || exit 1
+  rc=0; create_polkit_locked || rc=$?
+  (( rc == 0 )) && [[ -f $pamd/polkit-1 ]] || exit 2
+  rm -f "$pamd/polkit-1" "$backups/polkit-1.created-by-faceauth"
+) >"$out" 2>&1 || fail "face setup's own polkit-1 creation refuses a missing system-auth and writes nothing (step $?)" "$(cat "$out")"
+rm -rf "$backups"; mkdir -p "$backups"
+printf 'auth include system-auth\n' >"$pamd/sudo"
+pass "a polkit-1 over a missing, unreadable-as-libpam or pam_u2f system-auth is refused before anything is installed, and again before anything is written"
+
+# Regression (round 10, 8-X-15): face removal checks sudo and polkit-1 in
+# full before writing either. With a valid sudo and a polkit-1 holding a
+# bracketed include or a NUL byte, it stops with 1 and writes nothing at
+# all: not sudo, not the lock screen's key lane, no package.
+for kind in bracket nul; do
+  printf '%s\nauth include system-auth\n' 'auth      sufficient pam_faceauth.so socket=/run/faceauth/sock consent' >"$pamd/sudo"
+  if [[ $kind == bracket ]]; then
+    printf '%s\nauth [include] system-auth\n' 'auth      [success=done auth_err=die default=ignore] pam_faceauth.so socket=/run/faceauth/sock consent' >"$pamd/polkit-1"
+  else
+    printf '%s\nauth required pam_unix.so\0suffix\nauth include system-auth\n' 'auth      [success=done auth_err=die default=ignore] pam_faceauth.so socket=/run/faceauth/sock consent' >"$pamd/polkit-1"
+  fi
+  printf '#%%PAM-1.0\nauth       sufficient                  pam_faceauth.so socket=/run/faceauth/sock key-unlock\nauth       required                    pam_deny.so\n' >"$pamd/omarchy-lock-fido2"
+  before_sudo=$(cat "$pamd/sudo"); before_polkit=$(md5sum <"$pamd/polkit-1")
+  rc=0; keep_pam=1 TEST_PKG=present run_script "$remove" present ok match --keep-templates || rc=$?
+  (( rc == 1 )) || fail "face removal stops with 1 on a polkit-1 with a $kind" "rc=$rc $(cat "$out")"
+  grep -q "$pamd/polkit-1" "$out" || fail "face removal names polkit-1 ($kind)" "$(cat "$out")"
+  [[ $(cat "$pamd/sudo") == "$before_sudo" && $(md5sum <"$pamd/polkit-1") == "$before_polkit" && -f $pamd/omarchy-lock-fido2 ]] || fail "face removal writes neither stack nor removes the key lane ($kind)" "$(cat "$calls")"
+  ! grep -q $'omarchy-pkg-drop\\|^sudo\trm\\|^sudo\tinstall\\|^sudo\tmktemp' "$calls" || fail "face removal changes nothing at all ($kind)" "$(cat "$calls")"
+done
+rm -f "$pamd/polkit-1" "$pamd/omarchy-lock-fido2"
+printf 'auth include system-auth\n' >"$pamd/sudo"
+pass "face removal checks both stacks in full before writing either, and stops with nothing written"
+
+# Regression (round 10): the depth bound is libpam's own, and libpam and
+# the allowlist agree on SC-1's escaped bracket. A tiny program runs the
+# real libpam (pam_start_confdir, pam_permit only) on synthetic stacks in a
+# private directory: a chain 16 stacks deep authenticates and passes
+# pam_stack_check, 17 fails in both, a self-include fails in both, and
+# `[success=ok\]` fails in libpam and is refused here while `[success=ok]`
+# passes both. Skipped where no compiler or libpam headers are installed.
+if command -v cc >/dev/null 2>&1 && [[ -f /usr/include/security/pam_appl.h ]]; then
+  lp="$test_tmp/libpam"
+  mkdir -p "$lp/conf"
+  cat >"$lp/h.c" <<'C'
+#include <security/pam_appl.h>
+#include <stdio.h>
+static int conv(int n, const struct pam_message **m, struct pam_response **r, void *d) { (void)n; (void)m; (void)d; *r = NULL; return PAM_CONV_ERR; }
+int main(int argc, char **argv) {
+  struct pam_conv c = { conv, NULL }; pam_handle_t *h = NULL;
+  if (argc != 3) return 3;
+  int rc = pam_start_confdir(argv[2], "nobody", &c, argv[1], &h);
+  if (rc != PAM_SUCCESS) return 2;
+  rc = pam_authenticate(h, 0);
+  pam_end(h, rc);
+  return rc == PAM_SUCCESS ? 0 : 1;
+}
+C
+  if cc -o "$lp/h" "$lp/h.c" -lpam 2>"$lp/cc.err"; then
+    (
+      source "$ROOT/install/helpers/pam-stack.sh"
+      c="$lp/conf"
+      bad=""
+      agree() {
+        local name=$1 want=$2 lib=0 chk=0
+        "$lp/h" "$c" "$name" || lib=$?
+        pam_stack_check "$c/$name" 2>/dev/null || chk=$?
+        if [[ $want == pass ]]; then (( lib == 0 && chk == 0 )) || bad+="$name: libpam=$lib check=$chk, want both to pass; "
+        else (( lib != 0 && chk != 0 )) || bad+="$name: libpam=$lib check=$chk, want both to fail; "; fi
+      }
+      for i in $(seq 1 16); do printf 'auth include c%d\n' $((i + 1)) >"$c/c$i"; done
+      printf 'auth required pam_permit.so\n' >"$c/c17"
+      agree c2 pass
+      agree c1 fail
+      printf 'auth include self\nauth required pam_permit.so\n' >"$c/self"; agree self fail
+      printf '%s\n' 'auth [success=ok\] pam_permit.so' 'auth required pam_permit.so' >"$c/esc"; agree esc fail
+      printf '%s\n' 'auth [success=ok] pam_permit.so' 'auth required pam_permit.so' >"$c/ctl"; agree ctl pass
+      (( pam_stack_include_depth == 16 )) || bad+="pam_stack_include_depth=$pam_stack_include_depth; "
+      [[ -z $bad ]] || fail "the allowlist's depth bound and bracket reading agree with the real libpam" "$bad"
+    )
+    pass "the allowlist's depth bound and bracket reading agree with the real libpam"
+  else
+    skip "libpam agreement: the probe did not build ($(head -c 200 "$lp/cc.err"))"
+  fi
+else
+  skip "libpam agreement: no C compiler or libpam headers"
+fi

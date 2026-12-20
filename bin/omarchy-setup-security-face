@@ -119,10 +119,18 @@ session    include      system-auth"
 
 # A polkit-1 that is there in any form, a FIFO included, goes the place
 # way, which refuses anything but a regular file, and is never written over.
+# A new one is checked first, with the stacks it includes, as an edit
+# would check it (pam_stack_new_problem), and nothing is written, the
+# marker included, when that fails.
 create_polkit_locked() {
+  local problem
   if [[ -e /etc/pam.d/polkit-1 || -L /etc/pam.d/polkit-1 ]]; then
     pam_stack_place_locked /etc/pam.d/polkit-1 face "$polkit_face_line"
     return
+  fi
+  if problem=$(pam_stack_new_problem /etc/pam.d/polkit-1 "$polkit_stack"); then
+    echo "cannot create polkit-1: $problem" >&2
+    return 2
   fi
   sudo install -dm700 "$marker_dir" &&
     pam_stack_write /etc/pam.d/polkit-1 "$polkit_stack" &&
@@ -214,13 +222,15 @@ ask_obscured_face_lock() {
 # the watch on for the user. After each, the widget is told to read again,
 # as Super+Ctrl+Shift+L does. The restart returns before the new daemon
 # listens (its unit is Type=simple and it loads its models first), and a
-# read nobody answers hides the widget, so this first waits, up to ten
-# seconds, for the daemon to answer a read of its own. Best-effort: a shell
-# that is not running fails nothing.
+# read nobody answers hides the widget, so this first waits for the daemon
+# to answer a read of its own: up to twenty reads half a second apart, each
+# given two seconds, and no new read once ten seconds have gone by, the
+# reads' own time counted. Best-effort: a shell that is not running fails
+# nothing.
 refresh_walk_away_widget() {
-  local tries=0
-  until faceauth presence mode >/dev/null 2>&1; do
-    (( ++tries < 20 )) || break
+  local tries=0 start=$SECONDS
+  until timeout 2 faceauth presence mode >/dev/null 2>&1; do
+    (( ++tries < 20 && SECONDS - start < 10 )) || break
     sleep 0.5
   done
   omarchy-shell -q omarchy.faceauth.presence refresh
@@ -237,17 +247,36 @@ closing_note() {
 
 # Face authentication takes over the key lines: sudo's and polkit's FIDO2
 # line becomes the face daemon's key-fallback line, with exactly its words,
-# and no pam_u2f line stays above or beside the face line. A key line setup
-# cannot carry over exactly (a word it does not mirror, another key file or
-# control, a second key line) stops setup here, before anything is
-# installed or changed, with status 2 (install/helpers/pam-stack.sh). Run
-# again right before the stacks are written, since enrollment takes a while.
-# Every stack either file includes is checked for both before either is
-# changed: one it cannot read, or one with a pam_faceauth or pam_u2f line of
-# its own, which no edit here would see or change, stops setup the same way.
+# and no pam_u2f line stays above or beside the face line. Every check this
+# setup makes of the stacks runs here, before anything is installed or
+# changed, and again right before the stacks are written, since enrollment
+# takes a while. First the allowlist (pam_stack_check in
+# install/helpers/pam-stack.sh): sudo, polkit-1, and every stack either
+# includes, must be plain lines libpam and these edits read alike; where
+# polkit has no file of its own, the stack setup would create is checked
+# the same way, with the stacks it would include. Then no stack either
+# includes may hold a pam_faceauth or pam_u2f line, which no edit here
+# would see or change. Then a key line setup cannot carry over exactly (a
+# word it does not mirror, another key file or control, a second key line)
+# stops it. Any of these stops setup with status 2, with the stack named.
 check_key_lines() {
   local file problems
   for file in /etc/pam.d/sudo /etc/pam.d/polkit-1; do
+    if [[ $file == */polkit-1 && ! -e $file && ! -L $file ]]; then
+      if problems=$(pam_stack_new_problem "$file" "$polkit_stack"); then
+        echo -e "\e[31mpolkit-1 cannot be created by this setup: a stack it would include cannot be read as libpam reads it, or holds a pam_faceauth or pam_u2f line:\e[0m" >&2
+        printf '  %s\n' "$problems" >&2
+        echo "Make each stack it would include (system-auth) a readable regular file of plain lines, with no pam_faceauth or pam_u2f line; then run this setup again." >&2
+        exit 2
+      fi
+      continue
+    fi
+    if ! problems=$(pam_stack_check "$file" 2>&1); then
+      echo -e "\e[31m${file##*/}, or a stack it includes, is not one this setup can read as libpam reads it:\e[0m" >&2
+      printf '  %s\n' "$problems" >&2
+      echo "Keep every line of $file, and of each stack it includes, to the plain forms: no backslash, no bracket outside one [code=action ...] control, no # partway through a line, and includes by bare name or absolute path of a readable regular file, with no loop; then run this setup again." >&2
+      exit 2
+    fi
     if problems=$(pam_stack_included_problem "$file"); then
       echo -e "\e[31m${file##*/}, or a stack it includes, cannot be changed by this setup:\e[0m" >&2
       printf '  %s\n' "$problems" >&2

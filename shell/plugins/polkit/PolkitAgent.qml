@@ -126,18 +126,37 @@ Item {
     }
   }
 
-  // The stack as Linux-PAM runs it: the stacks polkit-1's auth lines include
-  // or substack are read too, so a consent or fingerprint line in one counts
-  // (PolkitModel.pamStackLines). One that cannot be read counts as neither.
+  // Where polkit's stack lives, and where a bare include name is looked up.
+  readonly property string pamConfDir: "/etc/pam.d"
+
+  // A stack's text, read at once and afresh (a path read before is read
+  // again, never served from the last request), or null when it cannot be
+  // read. A FIFO or a directory is not a file to FileView: it reports the
+  // read as failed but still counts as loaded, with no text, so the failure
+  // is what tells it apart from an empty stack. With blockAllReads the
+  // failure lands inside reload().
   function readPamStack(path) {
     pamIncludeReader.path = path
+    pamIncludeReader.failed = false
+    pamIncludeReader.reload()
     var text = pamIncludeReader.text()
-    return pamIncludeReader.loaded ? text : null
+    return pamIncludeReader.loaded && !pamIncludeReader.failed ? text : null
   }
 
-  function loadPamConfig(raw) {
-    fingerprintConfigured = PolkitModel.fingerprintConfiguredFromPamConfig(raw, root.readPamStack, "/etc/pam.d")
-    faceConfigured = PolkitModel.faceConsentConfiguredFromPamConfig(raw, root.readPamStack, "/etc/pam.d")
+  // The stack as Linux-PAM runs it, read again on every request, so a change
+  // in polkit-1 or in any stack it includes counts from the next request on:
+  // one walk (PolkitModel.pamStackLines) reads polkit-1, then each stack it
+  // includes or substacks once, at most PolkitModel.PAM_READ_LIMIT of them
+  // and PolkitModel.PAM_INCLUDE_DEPTH deep, and both face and fingerprint
+  // are answered from it. A stack off the shell's allowlist, one that cannot
+  // be read, a loop, or a stack too deep or too wide counts as neither: the
+  // agent's own password card shows, and no cookie goes to the face daemon
+  // on a guess.
+  function refreshPamConfig() {
+    var top = root.pamConfDir + "/polkit-1"
+    var lines = PolkitModel.pamStackLines(root.readPamStack(top), root.readPamStack, root.pamConfDir, top)
+    fingerprintConfigured = PolkitModel.fingerprintInLines(lines)
+    faceConfigured = PolkitModel.faceConsentInLines(lines)
   }
 
   function refreshLidState() {
@@ -418,20 +437,13 @@ Item {
     NumberAnimation { target: root; property: "shakeOffset"; to: 8; duration: Style.duration(50); easing.type: Easing.InOutQuad }
     NumberAnimation { target: root; property: "shakeOffset"; to: 0; duration: Style.duration(55); easing.type: Easing.OutQuad }
   }
-  FileView {
-    path: "/etc/pam.d/polkit-1"
-    watchChanges: true
-    printErrors: false
-    onLoaded: root.loadPamConfig(text())
-    onLoadFailed: { root.fingerprintConfigured = false; root.faceConfigured = false }
-    onFileChanged: reload()
-  }
-
-  // Reads the stacks polkit-1 includes, at once, one at a time.
+  // Reads polkit-1 and the stacks it includes, at once, one at a time.
   FileView {
     id: pamIncludeReader
+    property bool failed: false
     blockAllReads: true
     printErrors: false
+    onLoadFailed: failed = true
   }
 
   Process {
@@ -499,6 +511,7 @@ Item {
       path: "/org/omarchy/PolkitAgent"
 
       onAuthenticationRequestStarted: {
+        root.refreshPamConfig()
         root.beginFlow()
         root.tellFaceauth()
       }

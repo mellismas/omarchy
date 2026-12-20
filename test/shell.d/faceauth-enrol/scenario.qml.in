@@ -107,6 +107,24 @@
         { wait: 1200, run: function() {
           root.serverCloses = false
           report("daemon-closing-stream-closes-window", !root.opened, "opened=" + root.opened)
+        } },
+        // A cancel still running when the window is hidden and opened again
+        // (round 10, 8-X-17): its late failure must not close the new
+        // session, and a cancel sent in the new one waits for it, then goes.
+        { wait: 300, run: function() { root.open(JSON.stringify({ user: "slow" })) } },
+        { wait: 600, run: function() {
+          report("old-session-stream-up", root.opened && root.streamed, "opened=" + root.opened + " streamed=" + root.streamed)
+          root.pressEscape()
+          root.close()
+          root.open(JSON.stringify({ user: "accepts" }))
+        } },
+        { wait: 600, run: function() {
+          report("new-session-stream-up", root.opened && root.streamed, "opened=" + root.opened + " streamed=" + root.streamed)
+          root.pressEscape()
+        } },
+        { wait: 1800, run: function() {
+          report("late-cancel-exit-keeps-new-session", root.opened && root.streamed, "opened=" + root.opened + " streamed=" + root.streamed)
+          root.close()
         } }
       ]
     }

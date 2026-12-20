@@ -723,3 +723,49 @@ pass "with face set up the lock screen takes the key through the daemon's key-un
   [[ -z $bad ]] || fail "FIDO2 setup checks every included stack of both files before writing either" "$bad"
 )
 pass "FIDO2 setup checks every included stack of both files before writing either"
+
+# Regression (round 10, 8-X-15 and SX-10): every stack check comes before
+# anything is installed, registered or written. A new registration against
+# a sudo whose include is missing, a polkit-1 with a NUL byte, or no
+# polkit-1 over a system-auth that is missing, off the allowlist or holds a
+# pam_u2f line (the stack setup would create includes it) stops setup with
+# 2: no package installed, no key registered, no stack written.
+cat >"$stub_bin/omarchy-pkg-add" <<'SH'
+#!/bin/bash
+printf 'omarchy-pkg-add\t%s\n' "$*" >>"$TEST_LOG"
+SH
+chmod +x "$stub_bin/omarchy-pkg-add"
+refused_first() {
+  local name=$1 rc=0
+  invoke_setup || rc=$?
+  (( rc == 2 )) || fail "FIDO2 setup stops with 2 ($name)" "rc=$rc $(cat "$calls")"
+  ! grep -q '^omarchy-pkg-add' "$calls" || fail "FIDO2 setup installs nothing ($name)" "$(cat "$calls")"
+  [[ ! -s $stages && ! -s $pamu_targets && ! -e $authfile ]] || fail "FIDO2 setup registers no key ($name)" "$(cat "$calls")"
+  ! grep -q $'^sudo\tinstall\t-m\\|^sudo\tmktemp\t'"$pamd" "$calls" || fail "FIDO2 setup writes no stack ($name)" "$(cat "$calls")"
+}
+for how in include substack; do
+  reset_run
+  printf 'auth %s absent\n' "$how" >"$pamd/sudo"
+  refused_first "sudo ${how}s a missing stack"
+  [[ $(cat "$pamd/sudo") == "auth $how absent" ]] || fail "sudo is left as it was ($how)"
+done
+reset_run
+printf 'auth required pam_unix.so\0x\nauth include system-auth\n' >"$pamd/polkit-1"
+refused_first "polkit-1 with a NUL byte"
+cp "$pamd/system-auth" "$test_tmp/system-auth.keep"
+for sa in missing u2f odd; do
+  reset_run
+  printf 'auth required pam_unix.so\n' >"$pamd/sudo"
+  rm -f "$pamd/system-auth"
+  case $sa in
+    u2f) printf 'auth sufficient pam_u2f.so cue\n' >"$pamd/system-auth" ;;
+    odd) printf 'auth required pam_unix.so [x]\n' >"$pamd/system-auth" ;;
+  esac
+  refused_first "no polkit-1 over a $sa system-auth"
+  [[ ! -e $pamd/polkit-1 ]] || fail "no polkit-1 is created over a $sa system-auth"
+done
+cp "$test_tmp/system-auth.keep" "$pamd/system-auth"
+reset_run
+invoke_setup || fail "FIDO2 setup still goes ahead on healthy stacks" "$(cat "$calls")"
+grep -q '^omarchy-pkg-add' "$calls" && [[ -f $authfile && -f $pamd/polkit-1 ]] || fail "and installs, registers and writes there" "$(cat "$calls")"
+pass "FIDO2 setup checks every stack, and the one it would create, before installing, registering or writing anything"

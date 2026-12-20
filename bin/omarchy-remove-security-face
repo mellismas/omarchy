@@ -62,15 +62,30 @@ remove_created_polkit_locked() {
 
 echo -e "\e[32mRemoving face authentication.\n\e[0m"
 
-# Removal changes sudo's and polkit's own stacks, never one they include,
-# and the shared edits refuse a stack whose includes hold a pam_faceauth or
-# pam_u2f line or cannot be read (install/helpers/pam-stack.sh). Both are
-# checked before anything changes, so removal never stops between them.
+# Removal changes sudo's and polkit's own stacks, never one they include.
+# Both are checked in full before anything changes, so removal never
+# writes one and stops at the other: each must pass the allowlist
+# (pam_stack_check in install/helpers/pam-stack.sh) with every stack it
+# includes, no stack either includes may hold a pam_faceauth or pam_u2f
+# line, and the edit itself must come out (a key-fallback line removal
+# cannot turn back into a pam_u2f line stops it here, not halfway).
 for pam_file in /etc/pam.d/sudo /etc/pam.d/polkit-1; do
+  [[ -e $pam_file || -L $pam_file ]] || continue
+  if ! pam_problem=$(pam_stack_check "$pam_file" 2>&1); then
+    echo -e "\e[31mFace authentication was not removed: ${pam_file##*/}, or a stack it includes, is not one removal can read as libpam reads it.\e[0m" >&2
+    printf '  %s\n' "$pam_problem" >&2
+    echo "Keep every line of it to the plain forms (no backslash, no bracket outside one [code=action ...] control, no # partway through a line, includes of readable regular files with no loop); then run this again." >&2
+    exit 1
+  fi
   if pam_problem=$(pam_stack_included_problem "$pam_file"); then
     echo -e "\e[31mFace authentication was not removed: ${pam_file##*/} includes a stack removal does not change.\e[0m" >&2
     printf '  %s\n' "$pam_problem" >&2
     echo "Take the line out of that stack by hand (it serves every service that includes it), or make it readable; then run this again." >&2
+    exit 1
+  fi
+  if ! pam_problem=$(pam_stack_render "$pam_file" unface "" 2>&1 >/dev/null); then
+    echo -e "\e[31mFace authentication was not removed: ${pam_file##*/} cannot be changed as intended.\e[0m" >&2
+    printf '  %s\n' "$pam_problem" >&2
     exit 1
   fi
 done

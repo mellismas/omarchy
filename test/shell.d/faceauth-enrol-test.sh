@@ -79,7 +79,10 @@ trap enrol_cleanup EXIT
 mkdir -p "$enrol_tmp/home" "$enrol_tmp/rt"
 chmod 700 "$enrol_tmp/rt"
 enrol_cli="$enrol_tmp/faceauth"
-printf '#!/bin/bash\nprintf "%%s\\n" "$*" >>"%s/cli.log"\n[[ " $* " == *" --user accepts "* ]]\n' "$enrol_tmp" >"$enrol_cli"
+# The scratch CLI takes a cancel for "accepts", refuses one for "refuses",
+# and for "slow" refuses it only after 1.2 seconds, long enough for the
+# window to be hidden and opened again while it runs (round 10, 8-X-17).
+printf '#!/bin/bash\nprintf "%%s\\n" "$*" >>"%s/cli.log"\n[[ " $* " == *" --user slow "* ]] && { sleep 1.2; exit 1; }\n[[ " $* " == *" --user accepts "* ]]\n' "$enrol_tmp" >"$enrol_cli"
 chmod +x "$enrol_cli"
 for mode in nodaemon daemon; do
   cfg="$enrol_tmp/$mode"
@@ -108,4 +111,9 @@ for mode in nodaemon daemon; do
   grep -q 'ENROLTEST DONE' <<<"$results" && ! grep -q 'ENROLTEST FAIL' <<<"$results" ||
     fail "the enrollment window closes when the daemon is not there, and keeps the daemon's own closing otherwise ($mode)" "$(sed -n '1,80p' "$log")"
 done
+# Round 10 (8-X-17): the new session's cancel waited for the old one's to
+# exit, then went; the old session's cancel went first.
+grep -A1 -x 'enrol-control cancel --user slow' "$enrol_tmp/cli.log" | tail -n 1 | grep -qx 'enrol-control cancel --user accepts' ||
+  fail "a cancel for the new session waits for the old session's cancel to exit, then goes" "$(cat "$enrol_tmp/cli.log")"
+pass "a cancel for the new session waits for the old session's cancel to exit, then goes"
 pass "the enrollment window closes itself when the daemon's stream never comes up or a cancel fails, and an old done tick never closes the next one"

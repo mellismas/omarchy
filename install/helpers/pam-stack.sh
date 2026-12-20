@@ -5,24 +5,18 @@
 # pam_u2f, so every use of the key goes through the daemon; without face it
 # is pam_u2f, as Omarchy has always written it. A line is a module's only
 # when it is an auth line and its module field, the word after the type and
-# the control (one word, or a bracketed group that can hold spaces), is
-# that module's name or a path to it, everything after `#` being a comment,
-# for placing and for removing alike; a module named in another line's
-# arguments is not on that line. Linux-PAM joins a line that ends in a
-# backslash with the next one, which these line-by-line checks cannot
-# follow, so a stack with such a line is refused everywhere. So is a stack
-# libpam reads differently from these checks: one with a NUL byte (libpam
-# reads a line only up to it), and an auth line with a bracket anywhere but
-# a control field of `key=value` actions (libpam takes the brackets off any
-# field, so `[auth]`, `[include]` and `[pam_u2f.so]` all run). A stack that
-# includes or substacks another is changed only while every stack it
-# includes, followed as libpam follows them, can be read and holds no line
-# of a module these edits manage (pam_faceauth, pam_u2f): the edits never
-# touch an included stack, so a line there would survive them unseen
-# (pam_stack_included_problem). Every change
-# replaces the whole file in one step, one change at a time on the whole
-# machine (pam_stack_locked), and a path that is not a regular file is
-# refused rather than read (pam_stack_regular).
+# the control, is that module's name or a path to it, for placing and for
+# removing alike; a module named in another line's arguments is not on that
+# line.
+#
+# These edits read a stack line by line, so they touch one only when libpam
+# would read every line of it, and of every stack it includes, exactly as
+# they do: each line must fit a short allowlist of plain forms
+# (pam_stack_check, below, which every caller runs before anything else),
+# and anything else is refused before any change, with the file and line
+# named. Every change replaces the whole file in one step, one change at a
+# time on the whole machine (pam_stack_locked), and a path that is not a
+# regular file is refused rather than read (pam_stack_regular).
 
 # The start of our pam_u2f line in each stack, as FIDO2 setup writes it.
 pam_stack_u2f_base() {
@@ -38,31 +32,50 @@ pam_stack_u2f_line() {
   echo "$(pam_stack_u2f_base "$1") cue authfile=/etc/fido2/fido2"
 }
 
-# The awk functions every mode uses. `module` is a line's module field,
-# read from its active part, and `on` the test every check of a line's
-# module goes through: the line's type is auth (without case, one leading
-# `-` allowed) and its module field is MOD.so, or a path ending in /MOD.so,
-# since a module named by its path counts by its file name, so a line that
-# runs /usr/lib/security/pam_u2f.so is a pam_u2f line (one setup did not
-# write, which the checks below then refuse to carry over). A name inside
-# the arguments, or one with a prefix (otherpam_u2f.so), never counts.
-# `cont` is a line Linux-PAM would join with the next: one ending in a
-# backslash, spaces or tabs after it allowed, counted even after a `#`.
-# `odd` is a line libpam reads differently from these checks: a type with a
-# bracket in it (any line), or an auth line with a bracket outside its
-# control field, or a bracketed control with no `key=value` action in it
-# (libpam takes a field's brackets off, so `[include]` includes). `unread`
-# is either, and `conted` the first such line of a stack, or 0. `wds` splits a line's
-# active part into words. A face line is pam_faceauth's consent or look
-# line, a key line its key-fallback line. `u2f_opts` reads a pam_u2f line
-# in our form (sufficient, Omarchy's key file once, and nothing but `cue`
-# and the PIN and user verification words besides, each at most once) as
-# the words a key-fallback line mirrors, and any other pam_u2f line as "-";
-# `fb_opts` reads a key-fallback line the same way.
-# The words keep each of absent, `=0` and `=1`, which pam_u2f treats
-# differently. `problems` names every key line face setup cannot take over
-# exactly, a second key line, and a continued line. `plain` reads sudo's
-# face line in the jump form an earlier setup wrote as `sufficient`.
+# The awk functions every mode uses. `bad` is the allowlist every line of
+# a stack must fit (pam_stack_check reads it for every stack it reaches),
+# giving the reason a line does not, or "" for one that does:
+#
+#   - a blank line, or a whole-line comment: optional spaces or tabs, `#`,
+#     then anything;
+#   - a directive, its fields separated by spaces or tabs: an optional `-`
+#     and a type, `auth`, `account`, `password` or `session` (any case, as
+#     libpam compares them); a control; a module (or, for `include` and
+#     `substack`, the stack to run, a bare name or an absolute path); and
+#     the module's arguments, if any;
+#   - a control is `required`, `requisite`, `sufficient`, `optional`,
+#     `include` or `substack` (any case, as libpam compares them), or the
+#     one bracket form: `[`, one or more `code=action` words separated by
+#     single spaces or tabs, `]`, where each code is one of libpam's return
+#     codes (_pam_token_returns, `default` included) and each action one of
+#     libpam's (ignore, bad, die, ok, done, reset) or a jump of 1 to
+#     999999999, both written as libpam reads them (lowercase);
+#   - nowhere in the line a backslash (libpam joins a line ending in one
+#     with the next, and reads `\]` inside brackets as part of them), a
+#     control character but the tab (a NUL, a carriage return), a `#` after
+#     the start of a directive, a bracket outside that one control field,
+#     `@include` (Debian's, a bad type to Arch's libpam) or an include that
+#     names no stack.
+#
+# `conted` is a stack's first line that does not fit, or 0, and `unread`
+# whether one line does not. `module` is a line's module field and `on`
+# the test every check of a line's module goes through: the line's type is
+# auth (without case, one leading `-` allowed) and its module field is
+# MOD.so, or a path ending in /MOD.so, since a module named by its path
+# counts by its file name, so a line that runs /usr/lib/security/pam_u2f.so
+# is a pam_u2f line (one setup did not write, which the checks below then
+# refuse to carry over). A name inside the arguments, or one with a prefix
+# (otherpam_u2f.so), never counts. `wds` splits a line's active part into
+# words. A face line is pam_faceauth's consent or look line, a key line its
+# key-fallback line. `u2f_opts` reads a pam_u2f line in our form
+# (sufficient, Omarchy's key file once, and nothing but `cue` and the PIN
+# and user verification words besides, each at most once) as the words a
+# key-fallback line mirrors, and any other pam_u2f line as "-"; `fb_opts`
+# reads a key-fallback line the same way. The words keep each of absent,
+# `=0` and `=1`, which pam_u2f treats differently. `problems` names every
+# key line face setup cannot take over exactly, a second key line, and a
+# line off the allowlist. `plain` reads sudo's face line in the jump form
+# an earlier setup wrote as `sufficient`.
 pam_stack_awk_lib='
 function act(l) { sub(/#.*/, "", l); return l }
 function module(l,   s) {
@@ -73,28 +86,48 @@ function module(l,   s) {
   sub(/[ \t].*/, "", s)
   return s
 }
-function cont(l) { return l ~ /\\[ \t]*$/ }
-function odd(l,   s, ty, rest, ctl) {
-  s = act(l); sub(/^[ \t]+/, "", s)
-  if (s == "") return 0
+function retkey(k) { return index(" success open_err symbol_err service_err system_err buf_err perm_denied auth_err cred_insufficient authinfo_unavail user_unknown maxtries new_authtok_reqd acct_expired session_err cred_unavail cred_expired cred_err no_module_data conv_err authtok_err authtok_recover_err authtok_lock_busy authtok_disable_aging try_again ignore abort authtok_expired module_unknown bad_item conv_again incomplete default ", " " k " ") > 0 }
+function bad(l,   s, ty, t, rest, inner, n, w, k, key, val, ctl, c, inc, mod) {
+  if (l ~ /[\001-\010\012-\037\177]/) return "a control character other than a tab (a carriage return, say)"
+  if (index(l, "\\")) return "a backslash, which libpam reads as a line continued or an escape"
+  if (l ~ /^[ \t]*(#|$)/) return ""
+  if (index(l, "#")) return "a # partway through a line, which libpam reads as the start of a comment"
+  s = l; sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s)
   ty = s; sub(/[ \t].*/, "", ty)
-  if (index(ty, "[") || index(ty, "]")) return 1
-  sub(/^-/, "", ty)
-  if (tolower(ty) != "auth") return 0
-  rest = s; sub(/^[^ \t]+[ \t]*/, "", rest)
+  if (ty ~ /^@/) return "@include, which libpam does not read as an include"
+  t = tolower(ty); sub(/^-/, "", t)
+  if (ty !~ /^-?[A-Za-z]+$/ || (t != "auth" && t != "account" && t != "password" && t != "session")) return "a type other than auth, account, password or session"
+  rest = substr(s, length(ty) + 1); sub(/^[ \t]+/, "", rest)
+  if (rest == "") return "no control"
+  inc = 0
   if (substr(rest, 1, 1) == "[") {
-    if (!match(rest, /^\[[^\]]*\]/)) return 1
-    ctl = substr(rest, 2, RLENGTH - 2)
-    if (index(ctl, "=") == 0) return 1
-    rest = substr(rest, RLENGTH + 1)
+    if (!match(rest, /^\[[^\]]*\]/)) return "a bracket that does not close"
+    inner = substr(rest, 2, RLENGTH - 2); rest = substr(rest, RLENGTH + 1)
+    if (inner == "") return "an empty bracket field"
+    if (index(inner, "[")) return "a bracket inside the control field"
+    if (inner ~ /^[ \t]|[ \t]$|[ \t][ \t]/) return "control words not separated by single spaces or tabs"
+    n = split(inner, w, /[ \t]/)
+    for (k = 1; k <= n; k++) {
+      if (!match(w[k], /^[a-z_]+=/)) return "a control word that is not code=action: " w[k]
+      key = substr(w[k], 1, RLENGTH - 1); val = substr(w[k], RLENGTH + 1)
+      if (!retkey(key)) return "a return code libpam does not know: " key
+      if (val !~ /^(ignore|bad|die|ok|done|reset|[1-9][0-9]?[0-9]?[0-9]?[0-9]?[0-9]?[0-9]?[0-9]?[0-9]?)$/) return "an action libpam does not know: " val
+    }
+    if (rest !~ /^[ \t]/) return "no space after the control field"
   } else {
-    ctl = rest; sub(/[ \t].*/, "", ctl)
-    if (index(ctl, "]")) return 1
+    ctl = rest; sub(/[ \t].*/, "", ctl); c = tolower(ctl)
+    if (c != "required" && c != "requisite" && c != "sufficient" && c != "optional" && c != "include" && c != "substack") return "a control other than required, requisite, sufficient, optional, include, substack or one [code=action ...] field"
+    inc = (c == "include" || c == "substack")
     rest = substr(rest, length(ctl) + 1)
   }
-  return index(rest, "[") || index(rest, "]")
+  if (index(rest, "[") || index(rest, "]")) return "a bracket outside the control field"
+  sub(/^[ \t]+/, "", rest)
+  mod = rest; sub(/[ \t].*/, "", mod)
+  if (mod == "") return (inc ? "an include that names no stack" : "no module")
+  if (inc && mod !~ /^\// && index(mod, "/")) return "an include that is neither a bare name nor an absolute path"
+  return ""
 }
-function unread(l) { return cont(l) || odd(l) }
+function unread(l) { return bad(l) != "" }
 function conted(n, line,   i) { for (i = 1; i <= n; i++) if (unread(line[i])) return i; return 0 }
 function on(l, mod,   m, t, n, ty) { ty = act(l); sub(/^[ \t]+/, "", ty); sub(/[ \t].*/, "", ty); sub(/^-/, "", ty); if (tolower(ty) != "auth") return 0; m = module(l); t = "/" mod ".so"; n = length(m) - length(t); return m == mod ".so" || (n >= 0 && substr(m, n + 1) == t) }
 function wds(l, w,   a, n, k, m) { n = split(act(l), a, /[ \t]+/); m = 0; for (k = 1; k <= n; k++) if (a[k] != "") w[++m] = a[k]; return m }
@@ -141,8 +174,7 @@ function u2f_line(o,   s) {
 function plain(l) { sub(/\[success=done authinfo_unavail=1 default=ignore\]/, "sufficient", l); return l }
 function problems(n, line, out,   i, keys, m) {
   keys = 0; m = 0
-  for (i = 1; i <= n; i++) if (cont(line[i])) out[++m] = line[i] " (a line continued on the next, which it cannot read)"
-  for (i = 1; i <= n; i++) if (!cont(line[i]) && odd(line[i])) out[++m] = line[i] " (a bracket outside a control field, which libpam reads differently)"
+  for (i = 1; i <= n; i++) if (unread(line[i])) out[++m] = line[i] " (" bad(line[i]) ")"
   for (i = 1; i <= n; i++) {
     if (!on(line[i], "pam_u2f") && !is_fb(line[i])) continue
     keys++
@@ -197,19 +229,21 @@ pam_stack_nul_free() {
 # key-fallback line it cannot read, or a second one, fails it.
 #
 # Sudo's face line in the old jump form is written back as `sufficient`.
-# A stack with a continued line fails every mode with status 3.
+# A stack that fails pam_stack_check, or whose includes hold a pam_faceauth
+# or pam_u2f line (pam_stack_included_problem), fails every mode with
+# status 3.
 pam_stack_render() {
   local file=$1 mode=$2 line=$3 u2fbase problem
   pam_stack_regular "$file" || return
   if problem=$(pam_stack_included_problem "$file"); then
-    echo "cannot change a stack that includes $problem" >&2
+    echo "cannot change this stack: $problem" >&2
     return 3
   fi
   u2fbase=$(pam_stack_u2f_base "$file")
   awk -v mode="$mode" -v face="$line" -v u2fbase="$u2fbase" "$pam_stack_awk_lib"'
     { line[NR] = $0 }
     END {
-      if ((c = conted(NR, line))) { print "cannot read a line continued on the next, or with a bracket outside a control field: " line[c] > "/dev/stderr"; exit 3 }
+      if ((c = conted(NR, line))) { print "cannot read a line off the allowlist (" bad(line[c]) "): " line[c] > "/dev/stderr"; exit 3 }
       faces = 0; custom = 0; fbs = 0; badfb = 0
       for (i = 1; i <= NR; i++) {
         if (is_face(line[i])) faces++
@@ -267,7 +301,7 @@ pam_stack_render() {
 
 # Every key line in FILE face setup cannot take over exactly (a word,
 # control or key file it cannot carry, or a second key line), and every
-# continued line, one per line of output with the reason. Returns 1 when
+# line off the allowlist, one per line of output with the reason. Returns 1 when
 # there is none. A FILE it cannot read (not a regular file, unreadable, or
 # one awk fails on) is a problem too, never none.
 pam_stack_key_problem() {
@@ -299,7 +333,7 @@ pam_stack_key_problem() {
 # line right below it (face), our key-fallback line right below the last
 # face line or a pam_u2f line where there is no face line (fido2), no key
 # line at all (unfido2), or no face or key-fallback line (unface). OLD or
-# NEW with a continued line never passes.
+# NEW with a line off the allowlist never passes.
 pam_stack_landed() {
   local mode=$1 line=$2 old=$3 new=$4 file=$5 u2fbase
   pam_stack_included_problem "$file" >/dev/null && return 1
@@ -423,13 +457,21 @@ pam_stack_place() {
 # Create FILE as CONTENT, under the lock, unless it exists by then; when it
 # does, put LINE in place in it as pam_stack_place would (MODE and LINE as
 # there), which refuses anything but a regular file, so a FIFO is never
-# taken for a missing file and written over. Returns 0 for a file created,
-# and pam_stack_place's codes otherwise.
+# taken for a missing file and written over. A new stack is checked first
+# as an edit would check it (pam_stack_new_problem): CONTENT and every
+# stack it would include (system-auth) must fit the allowlist, and none of
+# those may hold a pam_faceauth or pam_u2f line; otherwise nothing is
+# written. Returns 0 for a file created, and pam_stack_place's codes
+# otherwise.
 pam_stack_create_locked() {
-  local file=$1 content=$2 mode=$3 line=$4
+  local file=$1 content=$2 mode=$3 line=$4 problem
   if [[ -e $file || -L $file ]]; then
     pam_stack_place_locked "$file" "$mode" "$line"
     return
+  fi
+  if problem=$(pam_stack_new_problem "$file" "$content"); then
+    echo "cannot create $file: $problem" >&2
+    return 2
   fi
   pam_stack_write "$file" "$content" || return 2
 }
@@ -496,10 +538,14 @@ pam_stack_key_lane() {
 # line. Fails, with the reason on stdout, for no key line, more than one,
 # or one the scripts cannot carry: the same policy the daemon reads
 # (faceauth doctor's key rows). A FILE that is not a regular file, or one
-# with a continued line, fails the same way.
+# that fails pam_stack_check, fails the same way.
 pam_stack_u2f_extras() {
   if ! pam_stack_regular "$1"; then
     echo "a stack that is not a regular file"
+    return 1
+  fi
+  if ! pam_stack_check "$1" 2>/dev/null; then
+    echo "a stack off the allowlist ($pam_stack_where), which it cannot read"
     return 1
   fi
   awk "$pam_stack_awk_lib"'
@@ -507,7 +553,7 @@ pam_stack_u2f_extras() {
     is_fb($0) { fbs++; fl = $0 }
     on($0, "pam_u2f") { u2fs++; ul = $0 }
     END {
-      if (c) { print "a line continued on the next, or with a bracket outside a control field, which it cannot read"; exit 1 }
+      if (c) { print "a line off the allowlist, which it cannot read"; exit 1 }
       if (fbs && u2fs) { print "a pam_u2f line beside the key-fallback line"; exit 1 }
       if (fbs + u2fs != 1) { print (fbs + u2fs ? "more than one key line" : "no FIDO2 line"); exit 1 }
       o = fbs ? fb_opts(fl) : u2f_opts(ul)
@@ -518,104 +564,223 @@ pam_stack_u2f_extras() {
   ' "$1"
 }
 
-# Whether the stack FILE has an active auth line whose module field is
-# MOD.so (as `on` reads it), with WORD among its words when WORD is given,
-# as Linux-PAM runs the stack: an auth line whose control is `include` or
-# `substack` (any case, as libpam reads them) runs the stack it names, an
-# absolute path as given and a bare name in FILE's own directory (libpam's
-# config directory, /etc/pam.d, whichever stack names it), so that stack is
-# read the same way, to pam_stack_include_depth files deep. (`@include` is
-# Debian's, not Linux-PAM's: libpam reads it as a bad type, not an include.)
-# Returns 0 when it does, 1 when it certainly does not (a FILE that does
-# not exist at all included), and 2 when it cannot tell: a FILE, or a stack
-# it includes, that is not a regular file or cannot be read, one with a
-# continued line, a NUL byte or a line libpam reads differently (`odd`), an
-# include it cannot name, an included stack that does not exist, an include
-# loop or the depth cap, or an awk failure. A line found anywhere it can
-# read answers 0. pam_stack_where then names the stack the line was found
-# in (for 0) or the first one it could not read (for 2).
+# The one check every caller runs on a stack before anything else, and
+# every edit again right before it writes: whether FILE, and every stack
+# it includes or substacks, followed as libpam follows them, fits the
+# allowlist (`bad` in pam_stack_awk_lib). Returns 0 when it does, and 1,
+# with the stack (and line) and the reason on stderr and the stack in
+# pam_stack_where, when it does not. CONFDIR, libpam's config directory,
+# where a bare include name is looked up whichever stack names it, is
+# FILE's own directory unless given. A stack it reaches must exist, be a
+# regular file (or a link to one) it can read and hold no NUL byte; an
+# include of any type is followed (libpam reads the included stack for
+# that type's lines, and every line of it must fit all the same); a stack
+# that includes itself, directly or through others, however it is spelled
+# (a bare name, an absolute path, a link: stacks are compared by device
+# and inode), is refused, and so is one more than
+# pam_stack_include_depth stacks deep, counting FILE: libpam 1.7.3 aborts
+# a stack that reaches a 17th (include level 16), which the test suite
+# pins against the real library. Each stack is read once per check
+# however many stacks include it, and how deep it reaches is kept, so a
+# second way in deeper than the first is still held to the limit.
 pam_stack_include_depth=16
 pam_stack_where=""
 
-pam_stack_has_line() {
-  local -A pam_stack_seen=() pam_stack_done=()
-  local pam_stack_confdir pam_stack_own=${pam_stack_own:-1}
+pam_stack_check() {
+  local -A pam_stack_mark=() pam_stack_tall=()
+  local pam_stack_confdir=${2:-} pam_stack_h=0
+  [[ -n $pam_stack_confdir ]] || pam_stack_confdir=$(dirname -- "$1")
   pam_stack_where=""
+  pam_stack_check_in "$1" 0
+}
+
+# pam_stack_check for a stack about to be created as FILE with CONTENT:
+# CONTENT must fit the allowlist, and so must every stack it would
+# include, looked up from FILE's directory.
+pam_stack_check_new() {
+  local -A pam_stack_mark=() pam_stack_tall=()
+  local pam_stack_confdir pam_stack_h=0 out status=0
   pam_stack_confdir=$(dirname -- "$1")
-  pam_stack_has_line_in "$1" "$2" "${3:-}" 0
+  pam_stack_where=""
+  out=$(pam_stack_scan "" <<<"$2") || status=$?
+  if (( status != 0 )); then
+    pam_stack_refuse "$1" "$(pam_stack_scan_reason "$out" "$status")"
+    return
+  fi
+  pam_stack_follow "$1" 0 "$out"
+}
+
+pam_stack_refuse() {
+  pam_stack_where=$1
+  echo "$1 ($2)" >&2
+  return 1
+}
+
+# The awk pass pam_stack_check runs on one stack (FILE, or stdin for ""):
+# each include's type and target, one per line, and exit 0; or, for the
+# first line off the allowlist, its number and the reason, and exit 3.
+pam_stack_scan_prog='
+  { r = bad($0); if (r != "") { print NR "\t" r; exit 3 } }
+  {
+    n = wds($0, w); t = tolower(w[1]); sub(/^-/, "", t); c = tolower(w[2])
+    if (n >= 3 && (c == "include" || c == "substack")) print t "\t" w[3]
+    delete w
+  }
+'
+
+pam_stack_scan() {
+  if [[ -n $1 ]]; then
+    LC_ALL=C awk "$pam_stack_awk_lib$pam_stack_scan_prog" "$1"
+  else
+    LC_ALL=C awk "$pam_stack_awk_lib$pam_stack_scan_prog"
+  fi
+}
+
+pam_stack_scan_reason() {
+  if (( $2 == 3 )) && [[ $1 == *$'\t'* ]]; then
+    echo "line ${1%%$'\t'*}: ${1#*$'\t'}"
+  else
+    echo "a stack it cannot read"
+  fi
+}
+
+pam_stack_check_in() {
+  local file=$1 depth=$2 id out status=0
+  if [[ ! -e $file && ! -L $file ]]; then
+    pam_stack_refuse "$file" "no such stack"
+    return
+  fi
+  if [[ ! -f $file ]]; then
+    pam_stack_refuse "$file" "not a regular file"
+    return
+  fi
+  if [[ ! -r $file ]] || ! id=$(stat -L -c '%d:%i' -- "$file" 2>/dev/null) || [[ -z $id ]]; then
+    pam_stack_refuse "$file" "not readable"
+    return
+  fi
+  case ${pam_stack_mark[$id]:-} in
+    open)
+      pam_stack_refuse "$file" "an include loop: it includes itself, directly or through another stack"
+      return
+      ;;
+    done)
+      if (( depth + pam_stack_tall[$id] > pam_stack_include_depth )); then
+        pam_stack_refuse "$file" "deeper than libpam's limit of $pam_stack_include_depth stacks"
+        return
+      fi
+      pam_stack_h=${pam_stack_tall[$id]}
+      return 0
+      ;;
+  esac
+  if (( depth >= pam_stack_include_depth )); then
+    pam_stack_refuse "$file" "deeper than libpam's limit of $pam_stack_include_depth stacks"
+    return
+  fi
+  if ! pam_stack_nul_free "$file"; then
+    pam_stack_refuse "$file" "a NUL byte, which libpam reads a line only up to"
+    return
+  fi
+  out=$(pam_stack_scan "$file") || status=$?
+  if (( status != 0 )); then
+    pam_stack_refuse "$file" "$(pam_stack_scan_reason "$out" "$status")"
+    return
+  fi
+  pam_stack_mark[$id]=open
+  pam_stack_follow "$file" "$depth" "$out" || return
+  pam_stack_mark[$id]=done
+  pam_stack_tall[$id]=$pam_stack_h
+}
+
+# Check every include in OUT (pam_stack_scan's lines) of the stack at
+# DEPTH, and leave in pam_stack_h how many stacks deep it reaches,
+# counting itself.
+pam_stack_follow() {
+  local depth=$2 type target tall=1
+  while IFS=$'\t' read -r type target; do
+    [[ -n $target ]] || continue
+    [[ $target == /* ]] || target=$pam_stack_confdir/$target
+    pam_stack_check_in "$target" $((depth + 1)) || return
+    (( pam_stack_h + 1 > tall )) && tall=$((pam_stack_h + 1))
+  done <<<"$3"
+  pam_stack_h=$tall
+}
+
+# Whether the stack FILE has an active auth line whose module field is
+# MOD.so (as `on` reads it), with WORD among its words when WORD is given,
+# as Linux-PAM runs the stack: an auth line whose control is `include` or
+# `substack` runs the stack it names (a bare name in FILE's directory,
+# libpam's config directory, or an absolute path), so that stack is read
+# the same way. Returns 0 when it does, 1 when it certainly does not (or
+# FILE does not exist at all), and 2 when it cannot tell: FILE fails
+# pam_stack_check, so nothing in it, or in a stack it includes, is taken
+# at face value. pam_stack_where then names the stack the line was found
+# in (for 0) or the one pam_stack_check refused (for 2). Each stack is
+# read once however many stacks include it.
+pam_stack_has_line() {
+  local pam_stack_own=${pam_stack_own:-1} pam_stack_confdir
+  local -A pam_stack_seen=()
+  pam_stack_where=""
+  [[ -e $1 || -L $1 ]] || return 1
+  pam_stack_check "$1" 2>/dev/null || return 2
+  pam_stack_confdir=$(dirname -- "$1")
+  pam_stack_find "$1" "$2" "${3:-}" "$pam_stack_own"
 }
 
 # pam_stack_has_line, counting only the lines of the stacks FILE includes,
-# never FILE's own (FILE itself must still be readable).
+# never FILE's own.
 pam_stack_included_line() {
   pam_stack_own=0 pam_stack_has_line "$@"
 }
 
-pam_stack_unsure() {
-  [[ -n $pam_stack_where ]] || pam_stack_where=$1
-  return 2
-}
-
-pam_stack_has_line_in() {
-  local file=$1 mod=$2 word=$3 depth=$4 out status=0 target rc unsure=0 own=1
-  (( depth == 0 )) && ! [[ -e $file || -L $file ]] && return 1
-  [[ -f $file && -r $file ]] || { pam_stack_unsure "$file"; return; }
-  [[ -n ${pam_stack_done[$file]+x} ]] && return "${pam_stack_done[$file]}"
-  [[ -n ${pam_stack_seen[$file]+x} ]] && { pam_stack_unsure "$file"; return; }
-  (( depth >= pam_stack_include_depth )) && { pam_stack_unsure "$file"; return; }
-  pam_stack_nul_free "$file" || { pam_stack_done[$file]=2; pam_stack_unsure "$file"; return; }
-  (( depth == 0 && pam_stack_own == 0 )) && own=0
-  # awk prints each auth include's target and exits 0 for found, 1 for
-  # not found, 2 for a line it cannot read or a nameless include.
+# pam_stack_has_line's walk, on a stack pam_stack_check passed: FILE (or
+# stdin for "", a stack not yet written), its lines counted when OWN is 1.
+pam_stack_find() {
+  local file=$1 mod=$2 word=$3 own=$4 id out status=0 target rc
+  if [[ -n $file ]]; then
+    id=$(stat -L -c '%d:%i' -- "$file" 2>/dev/null) || { pam_stack_where=$file; return 2; }
+    [[ -z ${pam_stack_seen[$id]+x} ]] || return 1
+    pam_stack_seen[$id]=1
+  fi
   out=$(awk -v mod="$mod" -v word="$word" -v own="$own" "$pam_stack_awk_lib"'
-    unread($0) { c = 1 }
     own && on($0, mod) && (word == "" || has($0, word)) { found = 1 }
     {
-      n = wds($0, w); t = w[1]; sub(/^-/, "", t)
-      if (n >= 2 && tolower(t) == "auth" && (tolower(w[2]) == "include" || tolower(w[2]) == "substack")) {
-        if (n < 3) c = 1
-        else print w[3]
-      }
+      n = wds($0, w); t = tolower(w[1]); sub(/^-/, "", t); c = tolower(w[2])
+      if (n >= 3 && t == "auth" && (c == "include" || c == "substack")) print w[3]
       delete w
     }
-    END { exit(c ? 2 : (found ? 0 : 1)) }
-  ' "$file") || status=$?
-  (( status == 0 )) && { pam_stack_done[$file]=0; pam_stack_where=$file; return 0; }
-  (( status == 1 )) || { pam_stack_done[$file]=2; pam_stack_unsure "$file"; return; }
-  pam_stack_seen[$file]=1
+    END { exit(found ? 0 : 1) }
+  ' ${file:+"$file"}) || status=$?
+  if (( status == 0 )); then
+    pam_stack_where=${file:-$pam_stack_where}
+    return 0
+  fi
+  if (( status != 1 )); then
+    pam_stack_where=${file:-$pam_stack_where}
+    return 2
+  fi
   while IFS= read -r target; do
     [[ -n $target ]] || continue
     [[ $target == /* ]] || target=$pam_stack_confdir/$target
     rc=0
-    if [[ -e $target || -L $target ]]; then
-      pam_stack_has_line_in "$target" "$mod" "$word" $((depth + 1)) || rc=$?
-    else
-      pam_stack_unsure "$target" || rc=$?
-    fi
-    if (( rc == 0 )); then
-      unset 'pam_stack_seen[$file]'
-      pam_stack_done[$file]=0
-      return 0
-    fi
-    (( rc == 2 )) && unsure=1
+    pam_stack_find "$target" "$mod" "$word" 1 || rc=$?
+    (( rc == 1 )) || return "$rc"
   done <<<"$out"
-  unset 'pam_stack_seen[$file]'
-  rc=$(( unsure ? 2 : 1 ))
-  pam_stack_done[$file]=$rc
-  return "$rc"
+  return 1
 }
 
-# What stops these edits from changing FILE for what it includes: a stack
-# it includes or substacks (followed as pam_stack_has_line follows them)
-# that holds a pam_faceauth or pam_u2f auth line, which no edit here would
-# see or change, or one it cannot read, named on stdout with the reason.
-# Returns 1 when there is none, or no FILE at all. FILE itself is not
-# judged here: what cannot be read in it is refused where it is read (the
-# render, the key checks). Arch's `auth include system-auth`, with neither
-# module in system-auth, has none.
+# What stops these edits from changing FILE, named on stdout with the
+# reason: FILE, or a stack it includes, off the allowlist (pam_stack_check),
+# or a stack it includes or substacks that holds a pam_faceauth or pam_u2f
+# auth line, which no edit here would see or change. Returns 1 when there
+# is none, or no FILE at all. Arch's `auth include system-auth`, with
+# neither module in system-auth, has none.
 pam_stack_included_problem() {
-  local mod status
+  local mod status err
   [[ -e $1 || -L $1 ]] || return 1
+  if ! err=$(pam_stack_check "$1" 2>&1); then
+    echo "$err"
+    return 0
+  fi
   for mod in pam_faceauth pam_u2f; do
     status=0
     pam_stack_included_line "$1" "$mod" || status=$?
@@ -623,8 +788,37 @@ pam_stack_included_problem() {
       echo "$pam_stack_where (an included stack with a $mod line, which only the stack itself may hold here)"
       return 0
     fi
-    if (( status == 2 )) && [[ -n $pam_stack_where && $pam_stack_where != "$1" ]]; then
-      echo "$pam_stack_where (an included stack it cannot read as libpam does)"
+    if (( status != 1 )); then
+      echo "${pam_stack_where:-$1} (a stack it cannot read)"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# pam_stack_included_problem for a stack about to be created as FILE with
+# CONTENT: CONTENT and every stack it would include must fit the
+# allowlist, and no stack it would include may hold a pam_faceauth or
+# pam_u2f auth line. Named on stdout; returns 1 when there is none.
+pam_stack_new_problem() {
+  local mod status err pam_stack_confdir
+  local -A pam_stack_seen=()
+  if ! err=$(pam_stack_check_new "$1" "$2" 2>&1); then
+    echo "$err"
+    return 0
+  fi
+  pam_stack_confdir=$(dirname -- "$1")
+  for mod in pam_faceauth pam_u2f; do
+    pam_stack_seen=()
+    pam_stack_where=""
+    status=0
+    pam_stack_find "" "$mod" "" 0 <<<"$2" || status=$?
+    if (( status == 0 )); then
+      echo "$pam_stack_where (a stack the new $1 would include, with a $mod line, which only the stack itself may hold here)"
+      return 0
+    fi
+    if (( status != 1 )); then
+      echo "${pam_stack_where:-$1} (a stack it cannot read)"
       return 0
     fi
   done

@@ -595,8 +595,8 @@ pass "polkit still recognizes the agent behind a multi-line pkexec command"
 
 # Regression (round 7, SX-1, X-13, SX-6): the agent reads the polkit stack
 # as Linux-PAM does: a module counts only on an auth line (the type without
-# case, one leading `-`), a line ending in a backslash goes on in the next,
-# and a line ending in a carriage return is read without it.
+# case, one leading `-`). Since round 10 a backslash or a carriage return
+# anywhere puts the stack off the allowlist, so it counts as not configured.
 run_node_test <<'JS'
 const polkit = requireFromRoot('shell/plugins/polkit/PolkitModel.js')
 const consent = 'auth [success=done auth_err=die default=ignore] pam_faceauth.so socket=/run/faceauth/sock consent'
@@ -604,12 +604,12 @@ assert(!polkit.faceConsentConfiguredFromPamConfig('session required pam_faceauth
 assert(!polkit.fingerprintConfiguredFromPamConfig('session sufficient pam_fprintd.so\n'), 'a pam_fprintd session line is not fingerprint')
 assert(polkit.faceConsentConfiguredFromPamConfig(consent.replace(/^auth/, '-AUTH') + '\n'), 'an -AUTH face line is the face window')
 assert(polkit.fingerprintConfiguredFromPamConfig('Auth sufficient pam_fprintd.so\n'), 'an Auth fingerprint line is fingerprint')
-assert(polkit.faceConsentConfiguredFromPamConfig(consent + '\r\nauth include system-auth\r\n'), 'a stack with CRLF line ends still reads its face line')
-assert(polkit.faceConsentConfiguredFromPamConfig('auth [success=done auth_err=die default=ignore] \\\n  pam_faceauth.so socket=/run/faceauth/sock consent\n'), 'a face line continued on the next line is the face window')
-assert(!polkit.faceConsentConfiguredFromPamConfig('auth required pam_exec.so quiet \\  \nauth sufficient pam_faceauth.so socket=/run/faceauth/sock consent\n'), 'a face module joined into a pam_exec line is only its argument')
-assert(!polkit.fingerprintConfiguredFromPamConfig('auth required pam_exec.so quiet \\\npam_fprintd.so\n'), 'a fingerprint module joined into a pam_exec line is only its argument')
+assert(!polkit.faceConsentConfiguredFromPamConfig(consent + '\r\nauth include system-auth\r\n'), 'a stack with CRLF line ends is off the allowlist, so not configured (round 10)')
+assert(!polkit.faceConsentConfiguredFromPamConfig('auth [success=done auth_err=die default=ignore] \\\n  pam_faceauth.so socket=/run/faceauth/sock consent\n'), 'a face line continued on the next line is off the allowlist, so not configured (round 10)')
+assert(!polkit.faceConsentConfiguredFromPamConfig('auth required pam_exec.so quiet \\  \nauth sufficient pam_faceauth.so socket=/run/faceauth/sock consent\n'), 'a face module after a backslash is off the allowlist, so not configured (round 10)')
+assert(!polkit.fingerprintConfiguredFromPamConfig('auth required pam_exec.so quiet \\\npam_fprintd.so\n'), 'a fingerprint module after a backslash is off the allowlist, so not configured (round 10)')
 JS
-pass "the agent reads only auth lines, joins continued lines and drops carriage returns"
+pass "the agent reads only auth lines, and a backslash or carriage return counts as not configured"
 
 # Regression (round 8, SX-11): the agent reads polkit-1 as Linux-PAM runs
 # it: the stacks its auth lines include or substack (a bare name in the
@@ -617,8 +617,9 @@ pass "the agent reads only auth lines, joins continued lines and drops carriage 
 # or fingerprint line in one counts. What it cannot read (a missing stack,
 # a loop, a NUL byte, a line libpam reads differently) adds nothing, so a
 # module only there counts as not configured: the password card shows and
-# no cookie goes to the face daemon on a guess. A line it can read still
-# counts beside one it cannot.
+# no cookie goes to the face daemon on a guess. Since round 10 one stack
+# it cannot read makes the whole walk not configured, lines it can read
+# included.
 run_node_test <<'JS'
 const polkit = requireFromRoot('shell/plugins/polkit/PolkitModel.js')
 const consent = 'auth [success=done auth_err=die default=ignore] pam_faceauth.so socket=/run/faceauth/sock consent'
@@ -644,16 +645,209 @@ assert(fingerprint('auth include fp\nauth include system-auth\n'), 'a fingerprin
 assert(!face('auth include system-auth\n') && !fingerprint('auth include system-auth\n'), 'Arch\'s system-auth holds neither')
 assert(!face('account include child\n'), 'a non-auth include is not part of the auth stack')
 assert(!face('auth include missing\n'), 'a stack it cannot read adds nothing')
-assert(face(consent + '\nauth include missing\n'), 'a consent line it can read counts beside a stack it cannot')
+assert(!face(consent + '\nauth include missing\n'), 'a consent line beside a stack it cannot read is not configured (round 10)')
 assert(!face('auth include loop\n'), 'an include loop ends')
 assert(!face('auth include nul\n'), 'a stack with a NUL byte adds nothing')
 assert(!face('auth include odd\n') && !face('auth [include] child\n'), 'a line libpam reads differently adds nothing')
 assert(polkit.faceConsentConfiguredFromPamConfig(consent + '\n') && !polkit.faceConsentConfiguredFromPamConfig('auth include child\n'), 'without a reader, only the stack\'s own lines count, as before')
 const agent = require('fs').readFileSync(path.join(root, 'shell/plugins/polkit/PolkitAgent.qml'), 'utf8')
-assert(/fingerprintConfigured = PolkitModel\.fingerprintConfiguredFromPamConfig\(raw, root\.readPamStack, "\/etc\/pam\.d"\)/.test(agent)
-  && /faceConfigured = PolkitModel\.faceConsentConfiguredFromPamConfig\(raw, root\.readPamStack, "\/etc\/pam\.d"\)/.test(agent),
-  'the agent hands the model a reader for the stacks polkit-1 includes')
-assert(/id: pamIncludeReader\s+blockAllReads: true/.test(agent) && /return pamIncludeReader\.loaded \? text : null/.test(agent),
-  'the reader reads at once and answers null for a stack it cannot read')
+assert(/PolkitModel\.pamStackLines\(root\.readPamStack\(top\), root\.readPamStack, root\.pamConfDir, top\)/.test(agent)
+  && /readonly property string pamConfDir: "\/etc\/pam\.d"/.test(agent),
+  'the agent hands the model a reader for the stacks polkit-1 includes (round 10: one walk per request)')
+assert(/id: pamIncludeReader\s+property bool failed: false\s+blockAllReads: true[^}]*onLoadFailed: failed = true/.test(agent)
+  && /pamIncludeReader\.failed = false\s+pamIncludeReader\.reload\(\)/.test(agent)
+  && /return pamIncludeReader\.loaded && !pamIncludeReader\.failed \? text : null/.test(agent),
+  'the reader reads at once and answers null for a stack it cannot read, a FIFO or directory included (round 10)')
 JS
 pass "the agent follows polkit-1's auth includes and substacks, and counts nothing it cannot read"
+
+# Regression (round 10, Mike's allowlist in the agent): the agent reads a
+# stack only when every line of it, and of every stack it includes, fits
+# the shell's allowlist (pamLineProblem, the same forms as pam_stack_check).
+# Stock Arch stacks (test/shell.d/pam-stack) and FaceAuth's own lines
+# read, and the consent line counts in them; anything else, an unreadable
+# stack, a loop by any spelling, a nameless include or a stack past
+# libpam's 16 counts as not configured, so the password card shows.
+run_node_test <<'JS'
+const fs = require('fs')
+const polkit = requireFromRoot('shell/plugins/polkit/PolkitModel.js')
+const stock = name => fs.readFileSync(path.join(root, 'test/shell.d/pam-stack', name), 'utf8')
+const consent = 'auth      [success=done auth_err=die default=ignore] pam_faceauth.so socket=/run/faceauth/sock consent'
+let files = {}
+const reset = () => { files = { '/etc/pam.d/system-auth': stock('system-auth') } }
+const read = p => Object.prototype.hasOwnProperty.call(files, p) ? files[p] : null
+const lines = text => polkit.pamStackLines(text, read, '/etc/pam.d', '/etc/pam.d/polkit-1')
+const face = text => polkit.faceConsentConfiguredFromPamConfig(text, read, '/etc/pam.d', '/etc/pam.d/polkit-1')
+const fp = text => polkit.fingerprintConfiguredFromPamConfig(text, read, '/etc/pam.d', '/etc/pam.d/polkit-1')
+reset()
+assert(!face(stock('polkit-1')) && !fp(stock('polkit-1')), 'the stock polkit-1 holds neither')
+assert(face(stock('polkit-1').replace('#%PAM-1.0\n', '#%PAM-1.0\n' + consent + '\n')), 'the consent line setup writes counts in the stock stack')
+assert(face(consent + '\nauth      sufficient pam_faceauth.so socket=/run/faceauth/sock key-fallback cue\nauth       include      system-auth\n'), 'the stack every setup order ends in counts')
+assert(fp('auth [success=1\tdefault=ignore] pam_exec.so quiet /usr/bin/omarchy-hw-laptop-closed\nauth sufficient pam_fprintd.so\nauth include system-auth\n'), 'a clamshell gate and a fingerprint line count')
+const refused = [
+  '[auth] required pam_unix.so', 'auth required [pam_unix.so]', 'auth required pam_unix.so [arg]', 'auth required pam_unix.so arg]',
+  'auth [success=ok\\] pam_unix.so', 'auth required pam_exec.so quiet \\', '# a comment \\', 'auth [[success=ok]] pam_unix.so',
+  'auth [success=ok pam_unix.so', 'auth success=ok] pam_unix.so', 'auth [success=ok#] pam_unix.so', 'auth required pam_unix.so # note',
+  'auth [succes=ok] pam_unix.so', 'auth [SUCCESS=ok] pam_unix.so', 'auth [success=okay] pam_unix.so', 'auth [success=0] pam_unix.so',
+  'auth [] pam_unix.so', 'auth [ success=ok] pam_unix.so', 'auth [success=ok  default=bad] pam_unix.so', 'auth required pam_unix.so\r',
+  'auth required pam_unix.so\u0000x', 'auth required pam_unix.so\u0001', '@include common-auth', 'auth include', 'auth substack',
+  'auth include ./system-auth', 'auth', 'auth required', 'authx required pam_unix.so', 'auth requisitex pam_unix.so'
+]
+for (const bad of refused) {
+  reset()
+  assert(!face(consent + '\n' + bad + '\nauth include system-auth\n'), 'a stack with ' + JSON.stringify(bad) + ' is not configured')
+  files['/etc/pam.d/child'] = bad + '\n'
+  assert(!face(consent + '\nauth include child\n'), 'a stack including one with ' + JSON.stringify(bad) + ' is not configured')
+  assert(polkit.pamLineProblem(bad) !== '', 'off the allowlist: ' + JSON.stringify(bad))
+}
+for (const loop of ['auth include polkit-1', 'auth substack polkit-1', 'AUTH INCLUDE polkit-1', 'auth include /etc/pam.d/polkit-1', 'auth include /etc/pam.d/./polkit-1', 'auth include back', 'account include back', 'auth include missing']) {
+  reset()
+  files['/etc/pam.d/back'] = 'auth include polkit-1\n'
+  assert(!face(consent + '\n' + loop + '\n'), JSON.stringify(loop) + ' is not configured')
+}
+reset()
+for (let i = 1; i <= 16; i++) files['/etc/pam.d/c' + i] = i < 16 ? 'auth include c' + (i + 1) + '\n' : consent + '\n'
+assert(face('auth include c2\n'), 'a consent line 16 stacks deep, polkit-1 counted, counts (libpam reads it)')
+assert(!face('auth include c1\n'), 'one 17 stacks deep does not (libpam stops at 16): the depth bound matches the shell\'s')
+assert(polkit.PAM_INCLUDE_DEPTH === 16, 'the agent\'s depth bound is the shell\'s')
+files['/etc/pam.d/wide'] = 'auth include c12\nauth include c2\n'
+assert(!face('auth include wide\n'), 'a stack reached again deeper than the bound does not count')
+reset()
+for (const name of ['system-auth', 'polkit-1', 'sudo']) assert(lines(stock(name)) !== null, 'the stock ' + name + ' reads')
+JS
+pass "the agent applies the shell's allowlist: stock and FaceAuth stacks count, anything else is not configured"
+
+# Regression (round 10, 9-C-1, 9-X-19): one walk reads each stack once, by
+# its path, however many stacks include it, and never more than
+# PAM_READ_LIMIT; face and fingerprint come from that one walk. The seats'
+# 16-deep chain where every stack both includes and substacks the next
+# read 65,535 times before; a stack wider than the bound is not
+# configured.
+run_node_test <<'JS'
+const polkit = requireFromRoot('shell/plugins/polkit/PolkitModel.js')
+const consent = 'auth [success=done auth_err=die default=ignore] pam_faceauth.so socket=/run/faceauth/sock consent'
+const files = {}
+for (let i = 2; i <= 16; i++) files['/etc/pam.d/n' + i] = i < 16 ? `auth include n${i + 1}\nauth substack n${i + 1}\n` : consent + '\nauth sufficient pam_fprintd.so\n'
+let reads = 0
+const read = p => { reads++; return files[p] === undefined ? null : files[p] }
+const started = Date.now()
+const face = polkit.faceConsentConfiguredFromPamConfig('auth include n2\nauth substack n2\n', read, '/etc/pam.d', '/etc/pam.d/polkit-1')
+assert(face && reads === 15, 'each of the 15 included stacks is read once', 'face=' + face + ' reads=' + reads)
+assert(Date.now() - started < 200, 'the walk takes no time to speak of', 'ms=' + (Date.now() - started))
+reads = 0
+const walk = polkit.pamWalk('auth include n2\nauth substack n2\n', read, '/etc/pam.d', '/etc/pam.d/polkit-1')
+assert(walk.lines !== null && polkit.faceConsentInLines(walk.lines) && polkit.fingerprintInLines(walk.lines), 'the chain reads, and face and fingerprint both come from its one walk')
+assert(reads === 15 && walk.reads === 15, 'that one walk reads each stack once', 'reads=' + reads)
+// The seat's own input (x-seat-scripts/agent.js): a branch of include and
+// substack at every level, no top path.
+for (const depth of [4, 8, 12, 16]) {
+  let n = 0
+  const branch = i => 'auth include n' + i + '\nauth substack n' + i + '\n'
+  const seat = p => { n++; const i = Number(p.split('/n').pop()); return i === depth ? 'auth required pam_unix.so\n' : branch(i + 1) }
+  polkit.pamWalk(branch(1), seat, '/etc/pam.d')
+  assert(n <= polkit.PAM_READ_LIMIT && n <= depth, 'repeated paths ' + depth + ' deep read each stack once', 'reads=' + n)
+}
+const wide = {}
+let top = ''
+for (let i = 0; i < 40; i++) { wide['/etc/pam.d/w' + i] = 'auth required pam_unix.so\n'; top += 'auth include w' + i + '\n' }
+reads = 0
+const wideWalk = polkit.pamWalk(consent + '\n' + top, p => { reads++; return wide[p] === undefined ? null : wide[p] }, '/etc/pam.d', '/etc/pam.d/polkit-1')
+assert(wideWalk.lines === null && reads <= polkit.PAM_READ_LIMIT && polkit.PAM_READ_LIMIT === 32, 'a stack wider than the read bound is not configured, and stops reading at the bound', 'reads=' + reads)
+JS
+pass "one walk per request reads each stack once and at most PAM_READ_LIMIT stacks"
+
+# Regression (round 10, SX-11): the agent reads polkit-1 and every stack it
+# includes again on every request, in the request's start handler, before
+# anything reads faceConfigured, so a change in an included stack counts
+# from the next request on, in both directions. Run on the agent's own
+# refreshPamConfig and readPamStack against a reader that serves a stack
+# map the test rewrites between requests.
+run_node_test <<'JS'
+const fs = require('fs')
+const vm = require('vm')
+const polkit = requireFromRoot('shell/plugins/polkit/PolkitModel.js')
+const agent = fs.readFileSync(path.join(root, 'shell/plugins/polkit/PolkitAgent.qml'), 'utf8')
+const fn = name => { const m = agent.match(new RegExp('\\n  function ' + name + '\\([^]*?\\n  }')); assert(m, 'the agent has ' + name); return m[0] }
+const started = (agent.match(/onAuthenticationRequestStarted: \{([^]*?)\n      }/) || [])[1]
+assert(started && /root\.refreshPamConfig\(\)\s*root\.beginFlow\(\)/.test(started), 'each request refreshes the stack first, then begins its flow')
+assert(!/path: "\/etc\/pam\.d\/polkit-1"/.test(agent), 'no FileView keeps polkit-1 between requests')
+const consent = 'auth [success=done auth_err=die default=ignore] pam_faceauth.so socket=/run/faceauth/sock consent\n'
+const files = { '/etc/pam.d/polkit-1': 'auth include child\n', '/etc/pam.d/child': 'auth required pam_unix.so\n' }
+let reads = 0, reloads = 0
+const order = []
+const ctx = vm.createContext({
+  PolkitModel: polkit,
+  pamConfDir: '/etc/pam.d',
+  pamIncludeReader: {
+    path: '',
+    // FileView reads a FIFO as failed yet loaded, with no text.
+    reload() { reloads++; if (this.path === '/etc/pam.d/fifo') this.failed = true },
+    text() { reads++; return files[this.path] === undefined ? '' : files[this.path] },
+    get loaded() { return files[this.path] !== undefined || this.path === '/etc/pam.d/fifo' },
+    failed: false
+  },
+  faceConfigured: false,
+  fingerprintConfigured: false,
+  beginFlow() { order.push('begin:' + ctx.faceConfigured) },
+  tellFaceauth() { order.push('tell:' + ctx.faceConfigured) }
+})
+ctx.root = ctx
+vm.runInContext(fn('readPamStack') + fn('refreshPamConfig'), ctx)
+const request = () => { reads = 0; reloads = 0; vm.runInContext(started, ctx) }
+request()
+assert(!ctx.faceConfigured && reads === 2 && reloads === 2, 'a request reads polkit-1 and its include afresh', 'reads=' + reads + ' reloads=' + reloads)
+files['/etc/pam.d/child'] = consent
+request()
+assert(ctx.faceConfigured && reads === 2, 'the next request sees a consent line added to the included stack')
+files['/etc/pam.d/child'] = 'auth required pam_unix.so\n'
+request()
+assert(!ctx.faceConfigured, 'and sees it go again')
+files['/etc/pam.d/child'] = 'auth sufficient pam_fprintd.so\n'
+request()
+assert(ctx.fingerprintConfigured && !ctx.faceConfigured, 'a fingerprint line in the included stack counts from the next request')
+files['/etc/pam.d/polkit-1'] = consent + 'auth include fifo\n'
+request()
+assert(!ctx.faceConfigured, 'a read FileView reports failed, a FIFO, counts as not configured although it loads')
+files['/etc/pam.d/polkit-1'] = consent
+request()
+assert(ctx.faceConfigured, 'and the next request, without it, counts again: the failure is not kept')
+delete files['/etc/pam.d/polkit-1']
+request()
+assert(!ctx.fingerprintConfigured && !ctx.faceConfigured, 'no polkit-1 at all counts as neither')
+assert(order.join(',') === 'begin:false,tell:false,begin:true,tell:true,begin:false,tell:false,begin:false,tell:false,begin:false,tell:false,begin:true,tell:true,begin:false,tell:false', 'beginFlow and tellFaceauth see this request\'s answer', order.join(','))
+JS
+pass "the agent reads polkit-1 and its includes again on every request, before the flow begins"
+
+# Regression (round 10, SX-11, 9-C-1), offscreen on the agent's own
+# readPamStack, refreshPamConfig and reader (polkit/make-fixture.py), with
+# its config directory pointed at a scratch one: the real FileView reads
+# a stack again at the same path, a change in an included stack counts
+# from the next request in both directions, the 16-deep include-and-
+# substack chain takes no time, and a FIFO include returns at once as not
+# configured.
+if command -v quickshell >/dev/null 2>&1; then
+  pk_tmp=$(mktemp -d)
+  trap 'rm -rf "$proc_dir" "$pk_tmp"' EXIT
+  mkdir -p "$pk_tmp/conf" "$pk_tmp/home" "$pk_tmp/rt"
+  chmod 700 "$pk_tmp/rt"
+  printf 'auth include child\n' >"$pk_tmp/conf/polkit-1"
+  printf 'auth required pam_unix.so\n' >"$pk_tmp/conf/child"
+  for i in $(seq 2 15); do printf 'auth include n%d\nauth substack n%d\n' $((i + 1)) $((i + 1)) >"$pk_tmp/conf/n$i"; done
+  printf 'auth [success=done auth_err=die default=ignore] pam_faceauth.so socket=/run/faceauth/sock consent\n' >"$pk_tmp/conf/n16"
+  mkfifo "$pk_tmp/conf/fifo"
+  mkdir "$pk_tmp/conf/dir"
+  python3 "$SHELL_TEST_DIR/polkit/make-fixture.py" "$ROOT" "$pk_tmp/cfg" "$pk_tmp/conf" "$SHELL_TEST_DIR/polkit/scenario.qml.in" ||
+    fail "the polkit fixture builds from PolkitAgent.qml"
+  env -u WAYLAND_DISPLAY -u DISPLAY -u HYPRLAND_INSTANCE_SIGNATURE -u QT_QPA_PLATFORMTHEME \
+    HOME="$pk_tmp/home" XDG_RUNTIME_DIR="$pk_tmp/rt" XDG_CONFIG_HOME="$pk_tmp/home/.config" \
+    XDG_CACHE_HOME="$pk_tmp/home/.cache" XDG_STATE_HOME="$pk_tmp/home/.local/state" \
+    DBUS_SESSION_BUS_ADDRESS="unix:path=$pk_tmp/no-bus" QT_QPA_PLATFORM=offscreen \
+    timeout -s KILL 30 quickshell -p "$pk_tmp/cfg" --no-color >"$pk_tmp/log" 2>&1 || true
+  results=$(grep -o 'POLKITTEST .*' "$pk_tmp/log" || true)
+  printf '%s\n' "$results" | sed 's/^/# /'
+  grep -q 'POLKITTEST DONE' <<<"$results" && (( $(grep -c '^POLKITTEST ok' <<<"$results") == 9 )) && ! grep -q 'POLKITTEST FAIL' <<<"$results" ||
+    fail "the agent re-reads every stack per request, at once, in a running Quickshell" "$(sed -n '1,60p' "$pk_tmp/log")"
+  pass "the agent re-reads every stack per request, at once, in a running Quickshell"
+else
+  skip "quickshell not installed; skipping the agent's offscreen re-read"
+fi

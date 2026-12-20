@@ -80,7 +80,15 @@ FaceAuthOverlay {
   // wherever the daemon walks it.
   readonly property bool showTarget: root.step === "centre" || root.step === "path" || root.step === "hold"
 
+  // Each open starts a session of its own. A control word is bound to the
+  // session it was sent for, so a cancel still running when the window is
+  // hidden and opened again can never close, or reach, the new session.
+  property int session: 0
+  // Control words waiting for the one control process, oldest first.
+  property var controlQueue: []
+
   function open(payloadJson) {
+    root.session++
     var payload = {}
     try { payload = JSON.parse(String(payloadJson || "{}")) } catch (e) { payload = {} }
     root.user = String(payload.user || Quickshell.env("USER") || "")
@@ -104,9 +112,24 @@ FaceAuthOverlay {
   }
 
   function control(word) {
-    controlProc.word = word
-    controlProc.command = ["/usr/bin/faceauth", "enrol-control", word, "--user", root.user]
-    controlProc.running = true
+    root.controlQueue = root.controlQueue.concat([{ word: word, user: root.user, session: root.session }])
+    root.nextControl()
+  }
+
+  // Start the oldest waiting word once the last one has exited. A word
+  // from a session the window has since left is dropped, never sent.
+  function nextControl() {
+    while (!controlProc.running && root.controlQueue.length > 0) {
+      var next = root.controlQueue[0]
+      root.controlQueue = root.controlQueue.slice(1)
+      if (next.session !== root.session) continue
+      var word = next.word
+      controlProc.word = word
+      controlProc.session = next.session
+      controlProc.command = ["/usr/bin/faceauth", "enrol-control", word, "--user", next.user]
+      controlProc.running = true
+      return
+    }
   }
 
   // Cancel and Escape. With the stream up, the daemon ends the session and
@@ -121,10 +144,14 @@ FaceAuthOverlay {
   Process {
     id: controlProc
     property string word: ""
+    // The session the running word was sent for.
+    property int session: -1
     // A cancel the daemon did not take (it is gone) leaves nothing to close
-    // the window but the window.
+    // the window but the window, while the window still shows the session
+    // that sent it.
     onExited: function(exitCode) {
-      if (exitCode !== 0 && controlProc.word === "cancel" && root.opened) root.close()
+      if (exitCode !== 0 && controlProc.word === "cancel" && root.opened && controlProc.session === root.session) root.close()
+      Qt.callLater(root.nextControl)
     }
   }
 
