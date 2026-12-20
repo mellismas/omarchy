@@ -102,6 +102,13 @@ session   include system-auth'
 # no edit here would see or change. Then, with face set up, the key line
 # must be one the face daemon's key-fallback line can carry over exactly,
 # as face setup requires; without face, stock Omarchy's own rules stand.
+# Last, the change itself is made to sudo and polkit-1 as a pair without
+# writing anything, exactly as the write step would make it, and the
+# stacks as they would stand are checked again (pam_stack_pair_problem in
+# install/helpers/pam-stack.sh): a polkit-1 that includes sudo, a sudo that
+# includes polkit-1, or a key line render cannot carry stops here, before
+# the packages; with face set up, the lock screen's key lane is checked as
+# a new stack too, with system-local-login and every stack it includes.
 # Any of these stops setup with status 2, with the stack named, before
 # anything changes.
 check_key_lines() {
@@ -149,6 +156,17 @@ check_key_lines() {
       exit 2
     fi
   done
+  # The change itself, to both stacks as a pair, and the lock screen's key
+  # lane where face is set up (the lane is written only then).
+  local create="" lane=()
+  [[ -e /etc/pam.d/polkit-1 || -L /etc/pam.d/polkit-1 ]] || create=$fido2_polkit_stack
+  [[ ! -f /etc/pam.d/omarchy-lock-face ]] || lane=(/etc/pam.d/omarchy-lock-fido2 "$pam_stack_key_lane_stack")
+  if problems=$(pam_stack_pair_problem /etc/pam.d/sudo fido2 "" /etc/pam.d/polkit-1 fido2 "" "$create" "${lane[@]}"); then
+    echo -e "\e[31mThis setup cannot change sudo and polkit-1 together as it would change them, or write the lock screen's key lane:\e[0m" >&2
+    printf '  %s\n' "$problems" >&2
+    echo "Keep sudo and polkit-1 from including each other, keep each key line to one this setup can carry over, and make every stack the key lane includes (system-local-login, and the stacks it includes) a readable regular file of plain lines; then run this setup again." >&2
+    exit 2
+  fi
 }
 
 setup_pam_config() {
@@ -343,6 +361,16 @@ check_included_key_lines() {
       exit 1
     fi
   done
+  # Then the removal itself, made to both stacks as a pair without writing,
+  # exactly as remove_pam_config makes it (pam_stack_pair_problem): a
+  # polkit-1 the change would leave empty, say, stops here, before sudo is
+  # written.
+  if problem=$(pam_stack_pair_problem /etc/pam.d/sudo unfido2 "" /etc/pam.d/polkit-1 unfido2 "" ""); then
+    echo -e "\e[31mFIDO2 authentication was not removed: sudo and polkit-1 cannot both be changed as intended.\e[0m" >&2
+    printf '  %s\n' "$problem" >&2
+    echo "Keep a line of its own in each stack besides the FIDO2 line (polkit-1's vendor stack includes system-auth), and keep sudo and polkit-1 from including each other; then run this again." >&2
+    exit 1
+  fi
 }
 
 remove_fido2() {

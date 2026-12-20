@@ -851,3 +851,72 @@ if command -v quickshell >/dev/null 2>&1; then
 else
   skip "quickshell not installed; skipping the agent's offscreen re-read"
 fi
+
+# Regression (round 11, 10-X-20 / SC-6, SX-12, SC-5): the agent reads
+# includes only as libpam reads them. A blank line or a whole-line comment
+# (`# include optional modules`, `  # Substack for local users`,
+# `#auth include gone`), in polkit-1 or in a stack it includes, names no
+# stack: the walk opens nothing for it, and face and fingerprint still
+# count. An include named with a `..` part or a trailing `/` makes the walk
+# not configured: the kernel takes `..` after any link before it, and
+# libpam cannot open a name ending in `/`, so the agent, reading by name,
+# would read another stack or one libpam never runs. A control word counts
+# only in ASCII letters: `substac\u212A` (a Kelvin sign), which libpam
+# fails, is off the allowlist, so the stack is not configured.
+run_node_test <<'JS'
+const fs = require('fs')
+const os = require('os')
+const polkit = requireFromRoot('shell/plugins/polkit/PolkitModel.js')
+const stock = fs.readFileSync(path.join(root, 'test/shell.d/pam-stack/system-auth'), 'utf8')
+const consent = 'auth [success=done auth_err=die default=ignore] pam_faceauth.so socket=/run/faceauth/sock consent'
+const base = consent + '\nauth sufficient pam_fprintd.so\nauth include system-auth\n'
+for (const comment of ['# comment', '# include optional modules', '  # Substack for local users', '#auth include gone', '\t# auth substack /dev/zero', '#', '   ']) {
+  for (const child of [false, true]) {
+    const asked = []
+    const read = p => { asked.push(p); return p === '/etc/pam.d/system-auth' ? (child ? comment + '\n' : '') + stock : null }
+    const walk = polkit.pamWalk((child ? '' : comment + '\n') + base, read, '/etc/pam.d', '/etc/pam.d/polkit-1')
+    const where = (child ? 'system-auth' : 'polkit-1') + ' with ' + JSON.stringify(comment)
+    assert(walk.lines !== null && polkit.faceConsentInLines(walk.lines) && polkit.fingerprintInLines(walk.lines), where + ' reads, and face and fingerprint count', JSON.stringify(walk))
+    assert(asked.join(',') === '/etc/pam.d/system-auth', where + ' opens only system-auth', asked.join(','))
+  }
+}
+const files = { '/etc/pam.d/lexical': consent + '\n', '/etc/pam.d/system-auth': stock }
+const read = p => Object.prototype.hasOwnProperty.call(files, p) ? files[p] : null
+for (const name of ['/etc/pam.d/link/../lexical', '/etc/pam.d/../pam.d/lexical', '..', '/etc/pam.d/lexical/', 'lexical/', '/etc/pam.d/./link/../lexical', '/etc/pam.d/lexical/..', '/']) {
+  for (const control of ['include', 'substack']) {
+    const top = polkit.pamWalk('auth ' + control + ' ' + name + '\nauth include system-auth\n', read, '/etc/pam.d', '/etc/pam.d/polkit-1')
+    assert(top.lines === null, 'an ' + control + ' of ' + JSON.stringify(name) + ' is not configured', JSON.stringify(top))
+    files['/etc/pam.d/child'] = 'auth ' + control + ' ' + name + '\n'
+    const deep = polkit.pamWalk(consent + '\nauth include child\n', read, '/etc/pam.d', '/etc/pam.d/polkit-1')
+    assert(deep.lines === null && !polkit.faceConsentInLines(deep.lines), 'and so is one in an included stack (' + control + ' ' + JSON.stringify(name) + ')', JSON.stringify(deep))
+  }
+}
+for (const name of ['lexical', '/etc/pam.d/lexical', '/etc/pam.d//lexical', '/etc/pam.d/./lexical']) {
+  assert(polkit.faceConsentConfiguredFromPamConfig('auth include ' + name + '\n', read, '/etc/pam.d', '/etc/pam.d/polkit-1'), 'an include of ' + JSON.stringify(name) + ' still reads')
+}
+// The seat's own case, on real files: link/.. would be outside/ to the
+// kernel, whose lexical is pam_deny; the agent answers not configured
+// instead of reading pamd/lexical's consent line.
+const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'polkit-sx12-'))
+try {
+  const pamd = path.join(scratch, 'pamd'), outside = path.join(scratch, 'outside')
+  fs.mkdirSync(pamd); fs.mkdirSync(path.join(outside, 'inner'), { recursive: true })
+  fs.writeFileSync(path.join(pamd, 'lexical'), consent + '\n')
+  fs.writeFileSync(path.join(outside, 'lexical'), 'auth required pam_deny.so\n')
+  fs.symlinkSync(path.join(outside, 'inner'), path.join(pamd, 'link'))
+  const literal = path.join(pamd, 'link') + '/../lexical'
+  assert(fs.readFileSync(literal, 'utf8') === 'auth required pam_deny.so\n', 'the kernel reads link/../lexical outside the config directory')
+  const walk = polkit.pamWalk('auth include ' + literal + '\n', p => { try { return fs.statSync(p).isFile() ? fs.readFileSync(p, 'utf8') : null } catch (e) { return null } }, pamd, path.join(pamd, 'polkit-1'))
+  assert(walk.lines === null && !polkit.faceConsentInLines(walk.lines) && walk.reads === 0, 'the agent reads nothing for it and answers not configured', JSON.stringify(walk))
+} finally {
+  fs.rmSync(scratch, { recursive: true, force: true })
+}
+const K = '\u212A'
+files['/etc/pam.d/facestack'] = consent + '\n'
+for (const control of ['substac' + K, 'SUBSTAC' + K, 'requisite' + K, 'inc\u0131ude']) {
+  assert(polkit.pamLineProblem('auth ' + control + ' facestack') !== '', JSON.stringify(control) + ' is off the allowlist')
+  assert(!polkit.faceConsentConfiguredFromPamConfig('auth ' + control + ' facestack\nauth include system-auth\n', read, '/etc/pam.d', '/etc/pam.d/polkit-1'), 'a stack with ' + JSON.stringify(control) + ' is not configured')
+}
+assert(polkit.faceConsentConfiguredFromPamConfig('auth SubStack facestack\n', read, '/etc/pam.d', '/etc/pam.d/polkit-1'), 'an ASCII control in any case still counts')
+JS
+pass "the agent skips comment lines, refuses .. and a trailing / in an include, and counts a control only in ASCII letters"

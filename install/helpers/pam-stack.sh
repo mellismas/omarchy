@@ -14,9 +14,14 @@
 # they do: each line must fit a short allowlist of plain forms
 # (pam_stack_check, below, which every caller runs before anything else),
 # and anything else is refused before any change, with the file and line
-# named. Every change replaces the whole file in one step, one change at a
-# time on the whole machine (pam_stack_locked), and a path that is not a
-# regular file is refused rather than read (pam_stack_regular).
+# named. Before anything is installed or written, every caller also makes
+# its change to sudo and polkit-1 as a pair, without writing, exactly as
+# the write path would make it (pam_stack_pair_problem), and the lock
+# screen's stacks are checked as new stacks then and again right before
+# they are written (pam_stack_publish_locked). Every change replaces the
+# whole file in one step, one change at a time on the whole machine
+# (pam_stack_locked), and a path that is not a regular file is refused
+# rather than read (pam_stack_regular).
 
 # The start of our pam_u2f line in each stack, as FIDO2 setup writes it.
 pam_stack_u2f_base() {
@@ -115,8 +120,11 @@ function bad(l,   s, ty, t, rest, inner, n, w, k, key, val, ctl, c, inc, mod) {
     }
     if (rest !~ /^[ \t]/) return "no space after the control field"
   } else {
+    # ASCII letters only, before any case is folded: in a UTF-8 locale awk
+    # lowercases `substac\u212A` (a Kelvin sign) to `substack`, but libpam
+    # compares controls byte by byte, and fails it.
     ctl = rest; sub(/[ \t].*/, "", ctl); c = tolower(ctl)
-    if (c != "required" && c != "requisite" && c != "sufficient" && c != "optional" && c != "include" && c != "substack") return "a control other than required, requisite, sufficient, optional, include, substack or one [code=action ...] field"
+    if (ctl !~ /^[A-Za-z]+$/ || (c != "required" && c != "requisite" && c != "sufficient" && c != "optional" && c != "include" && c != "substack")) return "a control other than required, requisite, sufficient, optional, include, substack or one [code=action ...] field"
     inc = (c == "include" || c == "substack")
     rest = substr(rest, length(ctl) + 1)
   }
@@ -204,6 +212,46 @@ pam_stack_nul_free() {
   cmp -s -- "$1" <(tr -d '\000' <"$1")
 }
 
+# The stacks a pair check (pam_stack_pair_problem) has given the content a
+# change would write, keyed by directory entry (pam_stack_entry). Empty
+# outside a pair check, so every check reads the stacks on disk; inside
+# one, every read goes through pam_stack_proposed_at first.
+declare -gA pam_stack_proposed=()
+pam_stack_hit=""
+
+# FILE's directory entry: its directory with every link in it resolved, as
+# the kernel resolves it (a link, then any `..` after it), and its own
+# name. A publish (pam_stack_write's rename) replaces that entry.
+pam_stack_entry() {
+  local dir
+  dir=$(cd -P -- "$(dirname -- "$1")" 2>/dev/null && pwd -P) || return 1
+  printf '%s/%s' "${dir%/}" "$(basename -- "$1")"
+}
+
+# Whether FILE, opened as the kernel opens it once the pair check's
+# changes are written, reads a stack the check has given new content: FILE
+# is that stack's entry, or a link FILE leads through, one link at a time,
+# is. Leaves that entry in pam_stack_hit. A name ending in `/` is never a
+# stack (ENOTDIR), and nothing is proposed outside a pair check.
+pam_stack_proposed_at() {
+  local path=$1 hops=0 entry target
+  pam_stack_hit=""
+  (( ${#pam_stack_proposed[@]} )) || return 1
+  while (( hops++ < 40 )); do
+    [[ $path != */ ]] || return 1
+    entry=$(pam_stack_entry "$path") || return 1
+    if [[ -n ${pam_stack_proposed[$entry]+x} ]]; then
+      pam_stack_hit=$entry
+      return 0
+    fi
+    [[ -L $path ]] || return 1
+    target=$(readlink -- "$path") || return 1
+    [[ $target == /* ]] || target=$(dirname -- "$path")/$target
+    path=$target
+  done
+  return 1
+}
+
 # Print FILE as it should be, or fail (status 3, the reason on stderr)
 # where the key line cannot be carried over exactly: face setup takes over
 # the key lines, and never substitutes a default for a word it cannot read.
@@ -231,10 +279,15 @@ pam_stack_nul_free() {
 # Sudo's face line in the old jump form is written back as `sufficient`.
 # A stack that fails pam_stack_check, or whose includes hold a pam_faceauth
 # or pam_u2f line (pam_stack_included_problem), fails every mode with
-# status 3.
+# status 3. Inside a pair check (pam_stack_pair_problem) every stack, FILE
+# included, reads as that check has changed it.
 pam_stack_render() {
-  local file=$1 mode=$2 line=$3 u2fbase problem
-  pam_stack_regular "$file" || return
+  local file=$1 mode=$2 line=$3 u2fbase problem src=$1 content=""
+  if pam_stack_proposed_at "$file"; then
+    src=- content=${pam_stack_proposed[$pam_stack_hit]}
+  else
+    pam_stack_regular "$file" || return
+  fi
   if problem=$(pam_stack_included_problem "$file"); then
     echo "cannot change this stack: $problem" >&2
     return 3
@@ -296,7 +349,7 @@ pam_stack_render() {
       }
       for (i = 1; i <= m; i++) print out[i]
     }
-  ' "$file"
+  ' "$src" <<<"$content"
 }
 
 # Every key line in FILE face setup cannot take over exactly (a word,
@@ -305,19 +358,20 @@ pam_stack_render() {
 # there is none. A FILE it cannot read (not a regular file, unreadable, or
 # one awk fails on) is a problem too, never none.
 pam_stack_key_problem() {
-  local status=0
-  if [[ ! -f $1 || ! -r $1 ]]; then
+  local status=0 src=$1 content=""
+  if pam_stack_proposed_at "$1"; then
+    src=- content=${pam_stack_proposed[$pam_stack_hit]}
+  elif [[ ! -f $1 || ! -r $1 ]]; then
     echo "$1 (not a regular file it can read)"
     return 0
-  fi
-  if ! pam_stack_nul_free "$1"; then
+  elif ! pam_stack_nul_free "$1"; then
     echo "$1 (a NUL byte, which libpam reads a line only up to)"
     return 0
   fi
   awk "$pam_stack_awk_lib"'
     { line[NR] = $0 }
     END { m = problems(NR, line, why); for (i = 1; i <= m; i++) print why[i]; exit (m ? 0 : 1) }
-  ' "$1" || status=$?
+  ' "$src" <<<"$content" || status=$?
   if (( status > 1 )); then
     echo "$1 (a stack it cannot read)"
     return 0
@@ -480,6 +534,22 @@ pam_stack_create() {
   pam_stack_locked pam_stack_create_locked "$@"
 }
 
+# Write FILE, a stack these scripts own whole (a lock screen's), as
+# CONTENT, under the lock the caller holds. Right before it is published,
+# CONTENT is checked as a new stack (pam_stack_new_problem): it, and every
+# stack it would include (system-local-login, and what that includes),
+# must fit the allowlist, and no stack it includes for auth may hold a
+# pam_faceauth or pam_u2f line. Otherwise nothing is written and it
+# returns 2, the reason on stderr; 2 too for a write that fails.
+pam_stack_publish_locked() {
+  local problem
+  if problem=$(pam_stack_new_problem "$1" "$2"); then
+    echo "cannot write $1: $problem" >&2
+    return 2
+  fi
+  pam_stack_write "$1" "$2" || return 2
+}
+
 # Remove FILE, under the lock. Returns 1 when there was nothing to remove.
 pam_stack_remove_locked() {
   [[ -e $1 || -L $1 ]] || return 1
@@ -509,7 +579,8 @@ account    include                     system-local-login'
 # would read the key outside the daemon. Remove it otherwise. Returns 0 for
 # a change, 1 for none, 2 for a failure. Each check must answer for certain
 # (pam_stack_has_line 0 or 1): a stack it cannot tell about leaves the lane
-# as it is and returns 2.
+# as it is and returns 2. The lane is written only once it passes as a new
+# stack (pam_stack_publish_locked), the stacks it includes with it.
 pam_stack_key_lane_locked() {
   local lane=$1 face=$2 sudo_stack=$3 polkit_stack=$4 fb=0 u2f=0 polkit_u2f=0
   if [[ -f $face ]]; then
@@ -519,7 +590,7 @@ pam_stack_key_lane_locked() {
     (( fb == 2 || u2f == 2 || polkit_u2f == 2 )) && return 2
     if (( fb == 0 && u2f == 1 && polkit_u2f == 1 )); then
       [[ -f $lane && ! -L $lane && $(<"$lane") == "$pam_stack_key_lane_stack" ]] && return 1
-      pam_stack_write "$lane" "$pam_stack_key_lane_stack" || return 2
+      pam_stack_publish_locked "$lane" "$pam_stack_key_lane_stack" || return 2
       return 0
     fi
   fi
@@ -645,16 +716,20 @@ pam_stack_scan_reason() {
 }
 
 pam_stack_check_in() {
-  local file=$1 depth=$2 id out status=0
-  if [[ ! -e $file && ! -L $file ]]; then
+  local file=$1 depth=$2 id out status=0 key=""
+  # A stack a pair check has given new content is read as that content,
+  # a regular file once written, under an identity of its own: the write
+  # replaces its entry, so another name for the old file (a hard link)
+  # is another stack from then on.
+  if pam_stack_proposed_at "$file"; then
+    key=$pam_stack_hit id="new:$pam_stack_hit"
+  elif [[ ! -e $file && ! -L $file ]]; then
     pam_stack_refuse "$file" "no such stack"
     return
-  fi
-  if [[ ! -f $file ]]; then
+  elif [[ ! -f $file ]]; then
     pam_stack_refuse "$file" "not a regular file"
     return
-  fi
-  if [[ ! -r $file ]] || ! id=$(stat -L -c '%d:%i' -- "$file" 2>/dev/null) || [[ -z $id ]]; then
+  elif [[ ! -r $file ]] || ! id=$(stat -L -c '%d:%i' -- "$file" 2>/dev/null) || [[ -z $id ]]; then
     pam_stack_refuse "$file" "not readable"
     return
   fi
@@ -676,11 +751,14 @@ pam_stack_check_in() {
     pam_stack_refuse "$file" "deeper than libpam's limit of $pam_stack_include_depth stacks"
     return
   fi
-  if ! pam_stack_nul_free "$file"; then
+  if [[ -n $key ]]; then
+    out=$(pam_stack_scan "" <<<"${pam_stack_proposed[$key]}") || status=$?
+  elif ! pam_stack_nul_free "$file"; then
     pam_stack_refuse "$file" "a NUL byte, which libpam reads a line only up to"
     return
+  else
+    out=$(pam_stack_scan "$file") || status=$?
   fi
-  out=$(pam_stack_scan "$file") || status=$?
   if (( status != 0 )); then
     pam_stack_refuse "$file" "$(pam_stack_scan_reason "$out" "$status")"
     return
@@ -720,7 +798,7 @@ pam_stack_has_line() {
   local pam_stack_own=${pam_stack_own:-1} pam_stack_confdir
   local -A pam_stack_seen=()
   pam_stack_where=""
-  [[ -e $1 || -L $1 ]] || return 1
+  [[ -e $1 || -L $1 ]] || pam_stack_proposed_at "$1" || return 1
   pam_stack_check "$1" 2>/dev/null || return 2
   pam_stack_confdir=$(dirname -- "$1")
   pam_stack_find "$1" "$2" "${3:-}" "$pam_stack_own"
@@ -732,16 +810,12 @@ pam_stack_included_line() {
   pam_stack_own=0 pam_stack_has_line "$@"
 }
 
-# pam_stack_has_line's walk, on a stack pam_stack_check passed: FILE (or
-# stdin for "", a stack not yet written), its lines counted when OWN is 1.
-pam_stack_find() {
-  local file=$1 mod=$2 word=$3 own=$4 id out status=0 target rc
-  if [[ -n $file ]]; then
-    id=$(stat -L -c '%d:%i' -- "$file" 2>/dev/null) || { pam_stack_where=$file; return 2; }
-    [[ -z ${pam_stack_seen[$id]+x} ]] || return 1
-    pam_stack_seen[$id]=1
-  fi
-  out=$(awk -v mod="$mod" -v word="$word" -v own="$own" "$pam_stack_awk_lib"'
+# One stack's pass of that walk (FILE, or stdin without one): the target of
+# each auth include or substack, one per line, and 0 when the stack's own
+# lines (counted when OWN is 1) hold an auth line of MOD, with WORD when
+# given; 1 when they do not.
+pam_stack_find_awk() {
+  awk -v mod="$1" -v word="$2" -v own="$3" "$pam_stack_awk_lib"'
     own && on($0, mod) && (word == "" || has($0, word)) { found = 1 }
     {
       n = wds($0, w); t = tolower(w[1]); sub(/^-/, "", t); c = tolower(w[2])
@@ -749,7 +823,27 @@ pam_stack_find() {
       delete w
     }
     END { exit(found ? 0 : 1) }
-  ' ${file:+"$file"}) || status=$?
+  ' "${@:4}"
+}
+
+# pam_stack_has_line's walk, on a stack pam_stack_check passed: FILE (or
+# stdin for "", a stack not yet written), its lines counted when OWN is 1.
+pam_stack_find() {
+  local file=$1 mod=$2 word=$3 own=$4 id out status=0 target rc key=""
+  if [[ -n $file ]]; then
+    if pam_stack_proposed_at "$file"; then
+      key=$pam_stack_hit id="new:$pam_stack_hit"
+    else
+      id=$(stat -L -c '%d:%i' -- "$file" 2>/dev/null) || { pam_stack_where=$file; return 2; }
+    fi
+    [[ -z ${pam_stack_seen[$id]+x} ]] || return 1
+    pam_stack_seen[$id]=1
+  fi
+  if [[ -n $key ]]; then
+    out=$(pam_stack_find_awk "$mod" "$word" "$own" <<<"${pam_stack_proposed[$key]}") || status=$?
+  else
+    out=$(pam_stack_find_awk "$mod" "$word" "$own" ${file:+"$file"}) || status=$?
+  fi
   if (( status == 0 )); then
     pam_stack_where=${file:-$pam_stack_where}
     return 0
@@ -776,7 +870,7 @@ pam_stack_find() {
 # neither module in system-auth, has none.
 pam_stack_included_problem() {
   local mod status err
-  [[ -e $1 || -L $1 ]] || return 1
+  [[ -e $1 || -L $1 ]] || pam_stack_proposed_at "$1" || return 1
   if ! err=$(pam_stack_check "$1" 2>&1); then
     echo "$err"
     return 0
@@ -821,6 +915,108 @@ pam_stack_new_problem() {
       echo "${pam_stack_where:-$1} (a stack it cannot read)"
       return 0
     fi
+  done
+  return 1
+}
+
+# What stops a setup or a removal from changing sudo and polkit-1 as a
+# pair, found before anything is installed or written: each change made as
+# the write path makes it, in its order, every check reading the stacks as
+# the steps before it leave them, then the stacks as they would stand held
+# to the checks the next run makes first. Nothing is written.
+#
+#   pam_stack_pair_problem SUDO SUDO_MODE SUDO_LINE \
+#     POLKIT POLKIT_MODE POLKIT_LINE POLKIT_NEW [FILE CONTENT]...
+#
+# SUDO, where it is there, is rendered in SUDO_MODE with SUDO_LINE
+# (pam_stack_render) and, where that changes it, compared with what it was
+# (pam_stack_landed), as pam_stack_place does; then POLKIT the same way,
+# or, where it is not there and POLKIT_NEW is given, checked as a new
+# stack of that content (pam_stack_new_problem), as pam_stack_create does.
+# A stack a step changes reads as changed from then on, by any name the
+# kernel would follow to it (pam_stack_proposed_at), so a polkit-1 that
+# includes sudo is checked against the sudo the first step would write,
+# as the write path would check it. Then each stack, as it would stand,
+# must pass pam_stack_check and pam_stack_included_problem (a sudo that
+# includes polkit-1 is held to the polkit-1 the second step would write),
+# and after a setup (face or fido2 mode) hold no key line a setup could
+# not take over (pam_stack_key_problem; after FIDO2 setup only where a
+# consent line is, as its own check reads them). Last, each FILE and
+# CONTENT pair, a lock screen's stack, must pass as a new stack read
+# against the stacks as they would stand. The first problem is named on
+# stdout, its stack first; returns 1 when there is none.
+pam_stack_pair_problem() {
+  local -A pam_stack_proposed=()
+  local polkit=$4 create=$7 file mode line old new why problem entry status i
+  local -a steps=("$1" "$2" "$3" "$4" "$5" "$6") stacks=() modes=()
+  for (( i = 0; i < 6; i += 3 )); do
+    file=${steps[i]} mode=${steps[i + 1]} line=${steps[i + 2]}
+    if [[ ! -e $file && ! -L $file ]] && ! pam_stack_proposed_at "$file"; then
+      [[ $file == "$polkit" && -n $create ]] || continue
+      if problem=$(pam_stack_new_problem "$file" "$create"); then
+        echo "$file (it cannot be created: $problem)"
+        return 0
+      fi
+      old="" new=$create
+    else
+      if pam_stack_proposed_at "$file"; then
+        old=${pam_stack_proposed[$pam_stack_hit]}
+      elif ! why=$(pam_stack_regular "$file" 2>&1); then
+        echo "$file ($why)"
+        return 0
+      else
+        old=$(<"$file")
+      fi
+      if ! new=$(pam_stack_render "$file" "$mode" "$line" 2>/dev/null); then
+        why=$(pam_stack_render "$file" "$mode" "$line" 2>&1 >/dev/null) || true
+        echo "$file (the change cannot be made: ${why:-a stack it cannot read})"
+        return 0
+      fi
+      if [[ $new != "$old" ]] && ! pam_stack_landed "$mode" "$line" "$old" "$new" "$file"; then
+        echo "$file (the change would not come out as intended)"
+        return 0
+      fi
+    fi
+    # Only a write replaces the stack's entry; one left as it was keeps
+    # its identity.
+    if [[ $new != "$old" || ! -e $file ]]; then
+      if ! entry=$(pam_stack_entry "$file"); then
+        echo "$file (its directory cannot be read)"
+        return 0
+      fi
+      pam_stack_proposed[$entry]=$new
+    fi
+    stacks+=("$file") modes+=("$mode")
+  done
+  for i in "${!stacks[@]}"; do
+    file=${stacks[i]} mode=${modes[i]}
+    if ! why=$(pam_stack_check "$file" 2>&1); then
+      echo "$file (once both stacks are changed: $why)"
+      return 0
+    fi
+    if problem=$(pam_stack_included_problem "$file"); then
+      echo "$file (once both stacks are changed: $problem)"
+      return 0
+    fi
+    [[ $mode == face || $mode == fido2 ]] || continue
+    status=0
+    [[ $mode == face ]] || pam_stack_has_line "$file" pam_faceauth consent || status=$?
+    if (( status == 2 )); then
+      echo "$file (once both stacks are changed: a stack it cannot read)"
+      return 0
+    fi
+    if (( status == 0 )) && problem=$(pam_stack_key_problem "$file"); then
+      echo "$file (once both stacks are changed: ${problem//$'\n'/; })"
+      return 0
+    fi
+  done
+  shift 7
+  while (( $# >= 2 )); do
+    if problem=$(pam_stack_new_problem "$1" "$2"); then
+      echo "$1 (it cannot be written: $problem)"
+      return 0
+    fi
+    shift 2
   done
   return 1
 }

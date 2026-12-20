@@ -33,6 +33,10 @@ mkdir -p "$stub_bin" "$pamd" "$backups" "$store" "$udev"
 # own are written in.
 printf '#%%PAM-1.0\nauth       [success=1 default=bad]     pam_unix.so          try_first_pass nullok\nauth       required                    pam_deny.so\nauth       required                    pam_permit.so\naccount    required                    pam_unix.so\n' >"$pamd/system-auth"
 cp "$pamd/system-auth" "$test_tmp/system-auth"
+# The lock screen's stacks include system-local-login, which setup checks
+# with every stack it includes before it writes them (round 11), so the
+# scratch tree has Arch's, as a machine does.
+cp "$SHELL_TEST_DIR/pam-stack/system-local-login" "$SHELL_TEST_DIR/pam-stack/system-login" "$pamd/"
 # Every run maps /etc/udev/rules.d into the scratch tree, whichever runner
 # starts it.
 export TEST_UDEV="$udev"
@@ -249,7 +253,9 @@ case "${1:-}" in
 esac
 SH
 
-for cmd in omarchy-pkg-add omarchy-pkg-drop systemctl omarchy-bar omarchy-plugin-disable omarchy-shell; do
+# omarchy-restart-hyprctl and hyprctl are stubbed too, so a reload never
+# reaches the Hyprland session running the tests (round 11).
+for cmd in omarchy-pkg-add omarchy-pkg-drop systemctl omarchy-bar omarchy-plugin-disable omarchy-shell omarchy-restart-hyprctl hyprctl; do
   cat >"$stub_bin/$cmd" <<SH
 #!/bin/bash
 
@@ -1565,6 +1571,11 @@ pass "only auth lines count for pam_u2f and pam_faceauth, whatever the type's ca
   mkdir -p "$d"
   bad=""
   printf 'face\n' >"$d/lock-face"
+  # The key lane includes system-local-login, which is checked right before
+  # the lane is written (round 11): Arch's here, as on a machine, so each
+  # case below is refused for its own stack.
+  cp "$SHELL_TEST_DIR/pam-stack/system-local-login" "$SHELL_TEST_DIR/pam-stack/system-login" "$d/"
+  printf 'auth required pam_unix.so\naccount required pam_unix.so\n' >"$d/system-auth"
   printf '%s\nauth include system-auth\n' 'auth      sufficient pam_faceauth.so socket=/run/faceauth/sock key-fallback cue' >"$d/sudo"
   u2f_stack=$'auth sufficient pam_u2f.so cue authfile=/etc/fido2/fido2\nauth include system-auth'
   lane() {
@@ -1743,6 +1754,9 @@ PAM
   pam_stack_write() { echo "write $1" >>"$writes"; }
   pam_stack_remove_locked() { echo "remove $1" >>"$writes"; return 1; }
   printf 'face\n' >"$d/lock-face"
+  # The key lane includes system-local-login, which is checked right before
+  # the lane is written (round 11): Arch's here, as on a machine.
+  cp "$SHELL_TEST_DIR/pam-stack/system-local-login" "$SHELL_TEST_DIR/pam-stack/system-login" "$d/"
   printf '#%%PAM-1.0\nauth include other\nauth include system-auth\n' >"$d/polkit-u2f"
   : >"$writes"
   rc=0; pam_stack_key_lane_locked "$d/lane" "$d/lock-face" "$d/sudo" "$d/polkit-u2f" 2>/dev/null || rc=$?
@@ -1809,6 +1823,11 @@ pass "pam_stack_has_line follows auth includes and substacks, and cannot tell wh
   pam_stack_write() { echo "write $1" >>"$writes"; }
   pam_stack_remove_locked() { echo "remove $1" >>"$writes"; return 1; }
   printf 'face\n' >"$d/lock-face"
+  # The key lane includes system-local-login, which is checked right before
+  # the lane is written (round 11): Arch's here, as on a machine, so each
+  # case below is refused for polkit-1.
+  cp "$SHELL_TEST_DIR/pam-stack/system-local-login" "$SHELL_TEST_DIR/pam-stack/system-login" "$d/"
+  printf 'auth required pam_unix.so\naccount required pam_unix.so\n' >"$d/system-auth"
   printf '%s\nauth required pam_unix.so\n' 'auth      sufficient pam_faceauth.so socket=/run/faceauth/sock key-fallback cue' >"$d/sudo"
   for text in '[auth] sufficient pam_u2f.so cue' 'auth sufficient [pam_u2f.so] cue' 'auth [include] u2f' 'auth sufficient pam_u2f.so\0x cue'; do
     printf '%b\nauth required pam_unix.so\n' "$text" >"$d/polkit-1"
@@ -2219,4 +2238,223 @@ C
   fi
 else
   skip "libpam agreement: no C compiler or libpam headers"
+fi
+
+# Regression (round 11, SX-10): the lock screen's stacks (omarchy-lock-face,
+# and the key lane omarchy-lock-fido2) include system-local-login. Setup
+# checks both as new stacks, with every stack they include, before
+# anything is installed, and again right before each is written: with
+# system-local-login missing or off the allowlist, or a stack it includes
+# missing, setup stops with 2, installs, enrolls and writes nothing, and
+# names the stack it cannot read.
+cp "$SHELL_TEST_DIR/pam-stack/system-local-login" "$SHELL_TEST_DIR/pam-stack/system-login" "$pamd/"
+for sll in missing odd login-missing; do
+  rm -rf "$backups"; mkdir -p "$backups"
+  rm -f "$pamd/polkit-1" "$pamd/omarchy-lock-face" "$pamd/omarchy-lock-fido2"
+  case $sll in
+    missing) rm -f "$pamd/system-local-login"; want="$pamd/system-local-login" ;;
+    odd) printf 'account include system-login # trailing\n' >"$pamd/system-local-login"; want="$pamd/system-local-login" ;;
+    login-missing) rm -f "$pamd/system-login"; want="$pamd/system-login" ;;
+  esac
+  rc=0; run_script "$setup" present ok match || rc=$?
+  saw=$(cat "$calls")
+  cp "$SHELL_TEST_DIR/pam-stack/system-local-login" "$SHELL_TEST_DIR/pam-stack/system-login" "$pamd/"
+  (( rc == 2 )) || fail "face setup stops with 2 when the lock screen's stacks include a $sll system-local-login" "rc=$rc $(cat "$out")"
+  [[ -z $saw ]] || fail "face setup installs, enrolls and writes nothing first ($sll)" "$saw"
+  [[ ! -e $pamd/omarchy-lock-face && ! -e $pamd/omarchy-lock-fido2 && ! -e $pamd/polkit-1 && $(cat "$pamd/sudo") == 'auth include system-auth' ]] || fail "face setup writes no stack ($sll)" "$(ls -A "$pamd")"
+  grep -q 'omarchy-lock-' "$out" && grep -qF "$want" "$out" || fail "face setup names the lock screen's stack and the one it cannot read ($sll)" "$(cat "$out")"
+done
+# system-local-login goes while enrollment runs: the second check, right
+# before the stacks are written, stops setup with nothing written.
+cp "$stub_bin/faceauth" "$test_tmp/faceauth-real"
+cat >"$stub_bin/faceauth" <<SH
+#!/bin/bash
+[[ \${1:-} == enroll ]] && rm -f "\$TEST_PAMD/system-local-login"
+exec "$test_tmp/faceauth-real" "\$@"
+SH
+rm -rf "$backups"; mkdir -p "$backups"
+rm -f "$pamd/polkit-1" "$pamd/omarchy-lock-face" "$pamd/omarchy-lock-fido2"
+rc=0; run_script "$setup" present ok match || rc=$?
+cp "$test_tmp/faceauth-real" "$stub_bin/faceauth"
+cp "$SHELL_TEST_DIR/pam-stack/system-local-login" "$pamd/"
+(( rc == 2 )) && grep -q $'^faceauth\tenroll' "$calls" || fail "face setup checks the lock screen's stacks again right before writing" "rc=$rc $(cat "$out")"
+! grep -q '\.sudo\.omarchy\.\|\.polkit-1\.omarchy\.\|omarchy-lock-' "$calls" && [[ ! -e $pamd/polkit-1 && ! -e $pamd/omarchy-lock-face ]] || fail "nothing is written when that check fails" "$(cat "$calls")"
+# Each lock stack is checked once more as it is published, under the lock:
+# the face lane, and the key lane FIDO2 or face setup writes.
+(
+  source "$ROOT/install/helpers/pam-stack.sh"
+  d="$test_tmp/r11-lock"
+  mkdir -p "$d"
+  writes="$d/writes"
+  : >"$writes"
+  pam_stack_write() { echo "write $1" >>"$writes"; }
+  lock=$'#%PAM-1.0\nauth       sufficient                  pam_faceauth.so socket=/run/faceauth/sock timeout=8\nauth       required                    pam_deny.so\naccount    include                     system-local-login'
+  cp "$test_tmp/system-auth" "$d/system-auth"
+  printf 'face\n' >"$d/lock-face"
+  printf '%s\nauth include system-auth\n' 'auth      sufficient pam_faceauth.so socket=/run/faceauth/sock key-fallback cue' >"$d/sudo"
+  printf 'auth include system-auth\n' >"$d/polkit-1"
+  rc=0; pam_stack_publish_locked "$d/omarchy-lock-face" "$lock" 2>"$d/err" || rc=$?
+  (( rc == 2 )) && [[ ! -s $writes ]] && grep -qF "$d/system-local-login" "$d/err" || { echo "face lane over a missing system-local-login: rc=$rc $(cat "$writes" "$d/err")"; exit 1; }
+  rc=0; pam_stack_key_lane_locked "$d/omarchy-lock-fido2" "$d/lock-face" "$d/sudo" "$d/polkit-1" 2>"$d/err" || rc=$?
+  (( rc == 2 )) && [[ ! -s $writes ]] && grep -qF "$d/system-local-login" "$d/err" || { echo "key lane over a missing system-local-login: rc=$rc $(cat "$writes" "$d/err")"; exit 2; }
+  cp "$SHELL_TEST_DIR/pam-stack/system-local-login" "$SHELL_TEST_DIR/pam-stack/system-login" "$d/"
+  rc=0; pam_stack_publish_locked "$d/omarchy-lock-face" "$lock" || rc=$?
+  (( rc == 0 )) && grep -qx "write $d/omarchy-lock-face" "$writes" || { echo "face lane over Arch's system-local-login: rc=$rc $(cat "$writes")"; exit 3; }
+  rc=0; pam_stack_key_lane_locked "$d/omarchy-lock-fido2" "$d/lock-face" "$d/sudo" "$d/polkit-1" || rc=$?
+  (( rc == 0 )) && grep -qx "write $d/omarchy-lock-fido2" "$writes" || { echo "key lane over Arch's system-local-login: rc=$rc $(cat "$writes")"; exit 4; }
+) >"$out" 2>&1 || fail "each lock stack is checked, with system-local-login, right before it is published, and refused with nothing written" "$(cat "$out")"
+rm -rf "$backups"; mkdir -p "$backups"
+printf 'auth include system-auth\n' >"$pamd/sudo"
+pass "the lock screen's stacks are checked with system-local-login before anything is installed, again before they are written, and as they are published"
+
+# Regression (round 11, 8-X-15): face setup makes its change to sudo and
+# polkit-1 as a pair before anything is installed, without writing:
+# sudo's render and landed check, then polkit-1's read against the sudo it
+# would write, then both as they would stand. A polkit-1 that includes or
+# substacks sudo (sudo would hold the face line), or a sudo that includes
+# polkit-1 (polkit-1 would), stops setup with 2 and nothing installed,
+# enrolled or written. Removal does the same: a polkit-1 holding only the
+# face line, which the removal would leave empty, stops it with 1 before
+# sudo is written.
+r11_face_sudo='auth      sufficient pam_faceauth.so socket=/run/faceauth/sock consent'
+r11_face_polkit='auth      [success=done auth_err=die default=ignore] pam_faceauth.so socket=/run/faceauth/sock consent'
+cp "$SHELL_TEST_DIR/pam-stack/system-local-login" "$SHELL_TEST_DIR/pam-stack/system-login" "$pamd/"
+for top in 'auth include sudo' 'auth substack sudo'; do
+  rm -rf "$backups"; mkdir -p "$backups"
+  rm -f "$pamd/omarchy-lock-face" "$pamd/omarchy-lock-fido2"
+  printf '#%%PAM-1.0\n%s\naccount include system-auth\n' "$top" >"$pamd/polkit-1"
+  before_polkit=$(cat "$pamd/polkit-1")
+  rc=0; run_script "$setup" present ok match || rc=$?
+  (( rc == 2 )) || fail "face setup stops with 2 when polkit-1 has '$top'" "rc=$rc $(cat "$out")"
+  [[ ! -s $calls ]] || fail "face setup installs, enrolls and writes nothing for '$top'" "$(cat "$calls")"
+  [[ $(cat "$pamd/sudo") == 'auth include system-auth' && $(cat "$pamd/polkit-1") == "$before_polkit" && ! -e $pamd/omarchy-lock-face ]] || fail "face setup leaves both stacks as they were ('$top')" "$(cat "$pamd/sudo" "$pamd/polkit-1")"
+  grep -qF "$pamd/polkit-1" "$out" && grep -q 'pam_faceauth' "$out" || fail "face setup names polkit-1 and the face line it would find in sudo ('$top')" "$(cat "$out")"
+done
+cp "$SHELL_TEST_DIR/pam-stack/polkit-1" "$pamd/polkit-1"
+printf 'auth include polkit-1\n' >"$pamd/sudo"
+rc=0; keep_pam=1 run_script "$setup" present ok match || rc=$?
+(( rc == 2 )) || fail "face setup stops with 2 when sudo includes polkit-1" "rc=$rc $(cat "$out")"
+[[ ! -s $calls ]] || fail "face setup installs, enrolls and writes nothing when sudo includes polkit-1" "$(cat "$calls")"
+[[ $(cat "$pamd/sudo") == 'auth include polkit-1' ]] && cmp -s "$pamd/polkit-1" "$SHELL_TEST_DIR/pam-stack/polkit-1" || fail "face setup leaves both stacks as they were (sudo includes polkit-1)" "$(cat "$pamd/sudo" "$pamd/polkit-1")"
+grep -qF "$pamd/sudo" "$out" && grep -q 'once both stacks are changed' "$out" || fail "face setup names sudo, as it would stand" "$(cat "$out")"
+# The same stacks without the cross include still take setup, both written.
+printf '#%%PAM-1.0\nauth include system-auth\naccount include system-auth\n' >"$pamd/polkit-1"
+rm -rf "$backups"; mkdir -p "$backups"
+run_script "$setup" present ok match || fail "face setup goes ahead when neither stack includes the other" "$(cat "$out")"
+grep -qxF "$r11_face_polkit" "$pamd/polkit-1" && grep -qxF "$r11_face_sudo" "$pamd/sudo" || fail "and writes both" "$(cat "$pamd/sudo" "$pamd/polkit-1")"
+# Removal: polkit-1 holds only the face line.
+printf '%s\nauth include system-auth\n' "$r11_face_sudo" >"$pamd/sudo"
+printf '%s\n' "$r11_face_polkit" >"$pamd/polkit-1"
+rm -f "$pamd/omarchy-lock-fido2"
+before_sudo=$(cat "$pamd/sudo"); before_polkit=$(cat "$pamd/polkit-1")
+rc=0; keep_pam=1 TEST_PKG=present run_script "$remove" present ok match --keep-templates || rc=$?
+(( rc == 1 )) || fail "face removal stops with 1 when the removal would leave polkit-1 empty" "rc=$rc $(cat "$out")"
+[[ $(cat "$pamd/sudo") == "$before_sudo" && $(cat "$pamd/polkit-1") == "$before_polkit" ]] || fail "face removal writes neither stack" "$(cat "$pamd/sudo" "$pamd/polkit-1")"
+! grep -q $'omarchy-pkg-drop\\|^sudo\trm\\|^sudo\tinstall\\|^sudo\tmktemp\\|omarchy-restart-hyprctl' "$calls" || fail "face removal changes nothing at all when polkit-1 would be left empty" "$(cat "$calls")"
+grep -qF "$pamd/polkit-1" "$out" || fail "face removal names polkit-1" "$(cat "$out")"
+rm -f "$pamd/polkit-1" "$pamd/omarchy-lock-face"
+rm -rf "$backups"; mkdir -p "$backups"
+printf 'auth include system-auth\n' >"$pamd/sudo"
+pass "face setup and removal make their change to sudo and polkit-1 as a pair before anything is installed or written"
+
+# Regression (round 11, 8-X-15): the pair check reads each stack the first
+# step changes as changed by any name the kernel would follow to it once
+# written (a link, a linked directory), and a hard link to the old file as
+# the old file, which the write leaves behind; it writes nothing and
+# leaves no proposal behind.
+(
+  source "$ROOT/install/helpers/pam-stack.sh"
+  d="$test_tmp/r11-pair"
+  mkdir -p "$d"
+  cp "$SHELL_TEST_DIR/pam-stack/system-auth" "$SHELL_TEST_DIR/pam-stack/system-local-login" "$SHELL_TEST_DIR/pam-stack/system-login" "$d/"
+  face='auth      sufficient pam_faceauth.so socket=/run/faceauth/sock consent'
+  pface='auth      [success=done auth_err=die default=ignore] pam_faceauth.so socket=/run/faceauth/sock consent'
+  bad=""
+  pair() {
+    local want=$1 name=$2 rc=0 before after
+    before=$(cd "$d" && ls -lA --time-style=+%s.%N | md5sum)
+    problem=$(pam_stack_pair_problem "$d/sudo" face "$face" "$d/polkit-1" face "$pface" "") || rc=$?
+    after=$(cd "$d" && ls -lA --time-style=+%s.%N | md5sum)
+    (( rc == want )) || bad+="$name: rc=$rc ($problem), want $want; "
+    [[ $before == "$after" ]] || bad+="$name: the directory changed; "
+    (( ${#pam_stack_proposed[@]} == 0 )) || bad+="$name: a proposal was left behind; "
+  }
+  reset() { rm -rf "$d/polkit-1" "$d/alias" "$d/old" "$d/dirlink"; cp "$SHELL_TEST_DIR/pam-stack/sudo" "$d/sudo"; }
+  reset; cp "$SHELL_TEST_DIR/pam-stack/polkit-1" "$d/polkit-1"; pair 1 "Arch's stacks"
+  reset; printf 'auth include sudo\n' >"$d/polkit-1"; pair 0 "polkit-1 includes sudo"
+  [[ $problem == "$d/polkit-1 "* && $problem == *pam_faceauth* ]] || bad+="polkit-1 includes sudo is named as '$problem'; "
+  reset; printf 'auth include %s\n' "$d/sudo" >"$d/polkit-1"; pair 0 "polkit-1 includes sudo by its absolute path"
+  reset; ln -s sudo "$d/alias"; printf 'auth substack alias\n' >"$d/polkit-1"; pair 0 "polkit-1 substacks a link to sudo"
+  reset; mkdir "$d/sub"; ln -s .. "$d/sub/up"; printf 'auth include %s\n' "$d/sub/up/sudo" >"$d/polkit-1"; pair 0 "polkit-1 includes sudo through a linked directory"; rm -rf "$d/sub"
+  reset; ln "$d/sudo" "$d/old"; printf 'auth include old\n' >"$d/polkit-1"; pair 1 "polkit-1 includes a hard link to the old sudo, which the write leaves as it was"
+  reset; ln -s sudo "$d/polkit-1"; pair 1 "polkit-1 a link to sudo (setup writes sudo, then polkit-1 over the link)"
+  reset; cp "$SHELL_TEST_DIR/pam-stack/polkit-1" "$d/polkit-1"; printf 'auth include polkit-1\n' >"$d/sudo"; pair 0 "sudo includes polkit-1"
+  [[ $problem == "$d/sudo "* && $problem == *'once both stacks are changed'* ]] || bad+="sudo includes polkit-1 is named as '$problem'; "
+  reset; rm -f "$d/polkit-1"; problem=""; rc=0
+  problem=$(pam_stack_pair_problem "$d/sudo" face "$face" "$d/polkit-1" face "$pface" $'auth include system-auth\naccount include system-auth') || rc=$?
+  (( rc == 1 )) && [[ ! -e $d/polkit-1 ]] || bad+="a polkit-1 to be created over Arch's system-auth: rc=$rc ($problem); "
+  rc=0; problem=$(pam_stack_pair_problem "$d/sudo" face "$face" "$d/polkit-1" face "$pface" "" "$d/omarchy-lock-face" $'auth required pam_deny.so\naccount include system-local-login') || rc=$?
+  (( rc == 1 )) || bad+="a lock stack over Arch's system-local-login: rc=$rc ($problem); "
+  mv "$d/system-local-login" "$d/sll.away"
+  rc=0; problem=$(pam_stack_pair_problem "$d/sudo" face "$face" "$d/polkit-1" face "$pface" "" "$d/omarchy-lock-face" $'auth required pam_deny.so\naccount include system-local-login') || rc=$?
+  mv "$d/sll.away" "$d/system-local-login"
+  (( rc == 0 )) && [[ $problem == "$d/omarchy-lock-face "* && $problem == *"$d/system-local-login"* ]] || bad+="a lock stack over a missing system-local-login: rc=$rc ($problem); "
+  [[ -z $bad ]] || fail "the pair check reads the stacks as the write path would leave them, and writes nothing" "$bad"
+)
+pass "the pair check reads the stacks as the write path would leave them, through links and not through hard links, and writes nothing"
+
+# Regression (round 11, Codex P2): Hyprland binds Super+Ctrl+Shift+L
+# (default/hypr/bindings/faceauth.lua) only where the faceauth program is
+# installed, and reads that once, when it loads its config. Setup reloads
+# Hyprland once the package is there, and removal once it is gone, so the
+# shortcut comes and goes with face authentication.
+rm -rf "$backups"; mkdir -p "$backups"
+rm -f "$pamd/polkit-1" "$pamd/omarchy-lock-face" "$pamd/omarchy-lock-fido2"
+run_script "$setup" present ok match || fail "setup succeeds for the reload check" "$(cat "$out")"
+add_line=$(grep -nx $'omarchy-pkg-add\tomarchy-faceauth' "$calls" | head -1 | cut -d: -f1) || add_line=""
+reload_line=$(grep -nxE $'omarchy-restart-hyprctl\t?' "$calls" | head -1 | cut -d: -f1) || reload_line=""
+[[ -n $add_line && -n $reload_line ]] && (( add_line < reload_line )) || fail "setup reloads Hyprland after it installs the faceauth package" "$(cat "$calls")"
+(( $(grep -cxE $'omarchy-restart-hyprctl\t?' "$calls") == 1 )) || fail "setup reloads Hyprland once" "$(cat "$calls")"
+keep_pam=1 run_script "$remove" present ok match || fail "removal succeeds for the reload check" "$(cat "$out")"
+drop_line=$(grep -n $'^omarchy-pkg-drop\tomarchy-faceauth' "$calls" | head -1 | cut -d: -f1) || drop_line=""
+reload_line=$(grep -nxE $'omarchy-restart-hyprctl\t?' "$calls" | head -1 | cut -d: -f1) || reload_line=""
+[[ -n $drop_line && -n $reload_line ]] && (( drop_line < reload_line )) || fail "removal reloads Hyprland after it drops the faceauth package" "$(cat "$calls")"
+rm -f "$pamd/omarchy-lock-face"
+run_script "$setup" absent ok match && fail "setup without an IR camera still fails"
+! grep -q 'omarchy-restart-hyprctl' "$calls" || fail "setup that installs nothing reloads nothing" "$(cat "$calls")"
+rm -rf "$backups"; mkdir -p "$backups"; rm -f "$pamd/polkit-1"
+printf 'auth include system-auth\n' >"$pamd/sudo"
+pass "setup and removal reload Hyprland around the faceauth package, so its shortcut follows it"
+
+# Regression (round 11, SC-5): the shell's allowlist, like the agent's,
+# counts a control only in ASCII letters, before it folds case. In a UTF-8
+# locale awk lowercases `substac\u212A` (a Kelvin sign) to `substack`,
+# which libpam fails, so a reader running in the person's locale (the key
+# line check, here) would otherwise take the line for a substack.
+r11_utf8=""
+for r11_loc in C.UTF-8 en_US.UTF-8; do
+  [[ $(printf 'substac\xe2\x84\xaa\n' | LC_ALL=$r11_loc awk '{ print tolower($0) }' 2>/dev/null) == substack ]] && { r11_utf8=$r11_loc; break; }
+done
+if [[ -z $r11_utf8 ]]; then
+  skip "the shell's allowlist counts a control only in ASCII letters (no UTF-8 locale in which awk folds a Kelvin sign)"
+else
+  (
+    source "$ROOT/install/helpers/pam-stack.sh"
+    d="$test_tmp/r11-sc5"
+    mkdir -p "$d"
+    bad=""
+    K=$'\xe2\x84\xaa'
+    for ctl in "substac$K" "SUBSTAC$K" "requisite$K" "inc"$'\xc4\xb1'"ude"; do
+      printf 'auth %s other\nauth include system-auth\n' "$ctl" >"$d/case"
+      rc=0; problem=$(LC_ALL=$r11_utf8 pam_stack_key_problem "$d/case") || rc=$?
+      (( rc == 0 )) && [[ $problem == *"a control other than"* ]] || bad+="'$ctl' read as a control under $r11_utf8 (rc=$rc: $problem); "
+      rc=0; LC_ALL=$r11_utf8 pam_stack_check "$d/case" 2>/dev/null || rc=$?
+      (( rc != 0 )) || bad+="pam_stack_check took '$ctl' under $r11_utf8; "
+    done
+    printf 'auth SubStack other\nauth include system-auth\n' >"$d/case"
+    rc=0; problem=$(LC_ALL=$r11_utf8 pam_stack_key_problem "$d/case") || rc=$?
+    (( rc == 1 )) || bad+="an ASCII control in any case is a problem under $r11_utf8 (rc=$rc: $problem); "
+    [[ -z $bad ]] || fail "the shell's allowlist counts a control only in ASCII letters, in any locale" "$bad"
+  )
+  pass "the shell's allowlist counts a control only in ASCII letters, in any locale, as libpam does"
 fi

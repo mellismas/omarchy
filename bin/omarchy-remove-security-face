@@ -89,6 +89,18 @@ for pam_file in /etc/pam.d/sudo /etc/pam.d/polkit-1; do
     exit 1
   fi
 done
+# Then the removal itself, made to both stacks as a pair without writing,
+# exactly as the steps below make it (pam_stack_pair_problem): each change
+# must come out as intended, polkit-1's read against the sudo the first
+# step leaves, and both must pass the checks above as they would stand.
+# A polkit-1 the change would leave empty, say, stops removal here, before
+# sudo is written.
+if pam_problem=$(pam_stack_pair_problem /etc/pam.d/sudo unface "" /etc/pam.d/polkit-1 unface "" ""); then
+  echo -e "\e[31mFace authentication was not removed: sudo and polkit-1 cannot both be changed as intended.\e[0m" >&2
+  printf '  %s\n' "$pam_problem" >&2
+  echo "Keep a line of its own in each stack besides the face line (polkit-1's vendor stack includes system-auth), and keep sudo and polkit-1 from including each other; then run this again." >&2
+  exit 1
+fi
 
 # PAM first, always, whatever else is chosen: dropping the module while the
 # stacks reference it would leave them unable to authenticate. The lock
@@ -184,6 +196,10 @@ sudo systemctl disable --now faceauth.service 2>/dev/null || true
 
 echo "Removing the face authentication packages..."
 omarchy-pkg-drop omarchy-faceauth omarchy-faceauth-models
+# Hyprland binds the walk-away shortcut only where the faceauth program is
+# installed (default/hypr/bindings/faceauth.lua), and reads that when it
+# loads its config, so it reloads now that the program is gone.
+omarchy-restart-hyprctl
 
 if (( templates_left )); then
   echo -e "\e[31mFace authentication has been removed, but the enrolled templates remain. Delete them with:\e[0m" >&2

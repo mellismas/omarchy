@@ -22,6 +22,10 @@ mkdir -p "$stub_bin" "$pamd"
 # includes, so the scratch tree has one, as a machine does, with no key
 # line in it.
 printf '#%%PAM-1.0\nauth       [success=1 default=bad]     pam_unix.so          try_first_pass nullok\nauth       required                    pam_deny.so\nauth       required                    pam_permit.so\naccount    required                    pam_unix.so\n' >"$pamd/system-auth"
+# The lock screen's key lane includes system-local-login, which setup
+# checks with every stack it includes before it writes the lane (round
+# 11), so the scratch tree has Arch's, as a machine does.
+cp "$SHELL_TEST_DIR/pam-stack/system-local-login" "$SHELL_TEST_DIR/pam-stack/system-login" "$pamd/"
 
 cleanup() {
   rm -rf "$test_tmp"
@@ -704,6 +708,9 @@ pass "with face set up the lock screen takes the key through the daemon's key-un
       }
       printf 'auth required pam_unix.so\n' >"$d/shared"
       printf 'face\n' >"$d/omarchy-lock-face"
+      # The key lane includes system-local-login, checked before the lane
+      # is written (round 11).
+      printf 'account required pam_unix.so\n' >"$d/system-local-login"
       : >"$d/writes"
       for stack in sudo polkit-1; do
         child=shared
@@ -769,3 +776,51 @@ reset_run
 invoke_setup || fail "FIDO2 setup still goes ahead on healthy stacks" "$(cat "$calls")"
 grep -q '^omarchy-pkg-add' "$calls" && [[ -f $authfile && -f $pamd/polkit-1 ]] || fail "and installs, registers and writes there" "$(cat "$calls")"
 pass "FIDO2 setup checks every stack, and the one it would create, before installing, registering or writing anything"
+
+# Regression (round 11, 8-X-15 and SX-10): FIDO2 setup makes its change to
+# sudo and polkit-1 as a pair before anything is installed, registered or
+# written: sudo's render and landed check, then polkit-1's read against the
+# sudo it would write, then both as they would stand. A polkit-1 that
+# includes or substacks sudo, a sudo that includes polkit-1, a key-fallback
+# line with a word it cannot carry and no consent line, and a face line
+# without consent beside a pam_u2f line it cannot take over each stop setup
+# with 2, nothing installed, registered or written. With face set up, the
+# lock screen's key lane, which includes system-local-login, is checked as
+# a new stack too: a missing system-local-login stops setup the same way.
+cp "$SHELL_TEST_DIR/pam-stack/system-local-login" "$SHELL_TEST_DIR/pam-stack/system-login" "$pamd/"
+for top in 'auth include sudo' 'auth substack sudo'; do
+  reset_run
+  printf '%s\n' "$top" >"$pamd/polkit-1"
+  refused_first "polkit-1 has '$top'"
+  [[ $(cat "$pamd/sudo") == 'auth include system-auth' && $(cat "$pamd/polkit-1") == "$top" ]] || fail "both stacks are left as they were ('$top')" "$(cat "$pamd/sudo" "$pamd/polkit-1")"
+done
+reset_run
+printf 'auth include polkit-1\n' >"$pamd/sudo"
+cp "$SHELL_TEST_DIR/pam-stack/polkit-1" "$pamd/polkit-1"
+refused_first "sudo includes polkit-1"
+[[ $(cat "$pamd/sudo") == 'auth include polkit-1' ]] && cmp -s "$pamd/polkit-1" "$SHELL_TEST_DIR/pam-stack/polkit-1" || fail "both stacks are left as they were (sudo includes polkit-1)"
+for top in 'auth sufficient pam_faceauth.so key-fallback extra' $'auth sufficient pam_faceauth.so\nauth sufficient pam_u2f.so cue'; do
+  reset_run
+  printf '%s\nauth include system-auth\n' "$top" >"$pamd/polkit-1"
+  before_polkit=$(cat "$pamd/polkit-1")
+  refused_first "polkit-1 has '${top//$'\n'/ + }'"
+  [[ $(cat "$pamd/sudo") == 'auth include system-auth' && $(cat "$pamd/polkit-1") == "$before_polkit" ]] || fail "both stacks are left as they were ('${top//$'\n'/ + }')" "$(cat "$pamd/sudo" "$pamd/polkit-1")"
+done
+lane_case() {
+  reset_run
+  printf '%s\n' "$lock_face" >"$pamd/omarchy-lock-face"
+  printf '%s\nauth include system-auth\n' "$face_sudo" >"$pamd/sudo"
+  printf '#%%PAM-1.0\n%s\nauth       include      system-auth\n' "$face_polkit" >"$pamd/polkit-1"
+}
+lane_case
+mv "$pamd/system-local-login" "$test_tmp/system-local-login.away"
+rc=0; invoke_setup 2>"$test_tmp/lane.err" || rc=$?
+mv "$test_tmp/system-local-login.away" "$pamd/system-local-login"
+(( rc == 2 )) || fail "with face set up, FIDO2 setup stops with 2 when the key lane would include a missing system-local-login" "rc=$rc $(cat "$test_tmp/lane.err")"
+! grep -q '^omarchy-pkg-add' "$calls" && [[ ! -s $stages && ! -e $authfile && ! -e $pamd/omarchy-lock-fido2 ]] || fail "and installs, registers and writes nothing" "$(cat "$calls")"
+grep -qF "$pamd/omarchy-lock-fido2" "$test_tmp/lane.err" && grep -qF "$pamd/system-local-login" "$test_tmp/lane.err" || fail "and names the key lane and system-local-login" "$(cat "$test_tmp/lane.err")"
+[[ $(cat "$pamd/sudo") == "$face_sudo"$'\nauth include system-auth' ]] || fail "sudo is left as it was (key lane)" "$(cat "$pamd/sudo")"
+lane_case
+invoke_setup || fail "with Arch's system-local-login, FIDO2 setup writes the key lane" "$(cat "$calls")"
+[[ $(cat "$pamd/omarchy-lock-fido2") == "$lock_expected" ]] || fail "the key lane is written once system-local-login reads" "$(cat "$pamd/omarchy-lock-fido2" 2>&1)"
+pass "FIDO2 setup makes its change to sudo and polkit-1 as a pair, and checks the key lane with system-local-login, before installing, registering or writing anything"

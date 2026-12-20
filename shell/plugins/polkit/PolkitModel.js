@@ -79,8 +79,11 @@ function pamLineProblem(line) {
     }
     if (!/^[ \t]/.test(rest)) return "no space after the control field"
   } else {
+    // ASCII letters only, before any case is folded: libpam compares
+    // controls without case byte by byte, so `substac\u212A` (a Kelvin sign,
+    // which JavaScript lowercases to k) is no control to it.
     var control = rest.split(/[ \t]/)[0]
-    if (PAM_CONTROLS.indexOf(control.toLowerCase()) === -1) return "a control off the allowlist"
+    if (!/^[A-Za-z]+$/.test(control) || PAM_CONTROLS.indexOf(control.toLowerCase()) === -1) return "a control off the allowlist"
     include = control.toLowerCase() === "include" || control.toLowerCase() === "substack"
     rest = rest.slice(control.length)
   }
@@ -105,7 +108,8 @@ var PAM_READ_LIMIT = 32
 
 // A path as libpam would open it, with `//`, `/./` and `..` resolved by
 // name (the agent cannot resolve links; a loop through a link runs into the
-// depth bound or the read bound instead, which count the same).
+// depth bound or the read bound instead, which count the same). An include
+// never reaches here with `..` in it (pamIncludePath).
 function pamNormalPath(path) {
   var out = []
   var parts = String(path).split("/")
@@ -117,6 +121,17 @@ function pamNormalPath(path) {
   return "/" + out.join("/")
 }
 
+// The stack an include names (an absolute path as given, a bare name in
+// DIR), or null for a name the agent cannot read as libpam opens it: one
+// with a `..` part, which the kernel takes after any link before it (the
+// agent, reading by name, would land elsewhere), or one ending in `/`,
+// which libpam cannot open as a file at all.
+function pamIncludePath(name, dir) {
+  var text = String(name)
+  if (text.charAt(text.length - 1) === "/" || text.split("/").indexOf("..") !== -1) return null
+  return pamNormalPath(text.charAt(0) === "/" ? text : dir + "/" + text)
+}
+
 // The auth lines of the stack RAW as Linux-PAM runs it, or null when it
 // cannot be read as these checks read it. An auth line whose control is
 // `include` or `substack` runs the stack it names (an absolute path as
@@ -124,7 +139,8 @@ function pamNormalPath(path) {
 // and must fit too. READFILE(path) gives a stack's text, or null when it
 // cannot be read (missing, unreadable, not a regular file). Null for: a
 // line off the allowlist (pamLineProblem) in any stack it reaches, a stack
-// it cannot read, an include loop (a stack revisited while it is still
+// it cannot read, an include named with a `..` part or a trailing `/`
+// (pamIncludePath), an include loop (a stack revisited while it is still
 // being read, TOPPATH naming RAW's own path), a stack deeper than
 // PAM_INCLUDE_DEPTH, or more than PAM_READ_LIMIT reads. One walk reads each
 // stack once (by its path) and keeps how deep each reaches, so a stack
@@ -146,14 +162,21 @@ function pamWalk(raw, readFile, confDir, topPath) {
     texts[path] = (text === null || text === undefined) ? null : String(text)
     return texts[path]
   }
+  // The stacks LINES include (auth includes only when AUTHONLY), each by
+  // pamIncludePath: null for one the walk cannot read. Blank lines and
+  // whole-line comments, as pamLineProblem tells them, include nothing,
+  // and a control counts only in ASCII letters, as there.
   function includes(lines, authOnly) {
     var out = []
     for (var i = 0; i < lines.length; i++) {
+      if (/^[ \t]*(#|$)/.test(lines[i])) continue
       var words = lines[i].replace(/^[ \t]+/, "").split(/[ \t]+/)
       var type = String(words[0] || "").replace(/^-/, "").toLowerCase()
-      var control = String(words[1] || "").toLowerCase()
+      var control = String(words[1] || "")
+      if (!/^[A-Za-z]+$/.test(control)) continue
+      control = control.toLowerCase()
       if ((control === "include" || control === "substack") && words[2] && (!authOnly || type === "auth"))
-        out.push(words[2].charAt(0) === "/" ? pamNormalPath(words[2]) : pamNormalPath(dir + "/" + words[2]))
+        out.push(pamIncludePath(words[2], dir))
     }
     return out
   }
@@ -172,6 +195,7 @@ function pamWalk(raw, readFile, confDir, topPath) {
     var targets = includes(lines, false)
     for (var j = 0; j < targets.length; j++) {
       var target = targets[j]
+      if (target === null) return false
       if (state[target] !== "open" && state[target] !== "done") {
         if (!check(target, read(target), depth + 1)) return false
       } else if (!check(target, null, depth + 1)) return false

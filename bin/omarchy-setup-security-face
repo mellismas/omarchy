@@ -144,9 +144,13 @@ create_polkit_locked() {
 # closed: an ignore-only stack fails closed on Linux-PAM 1.7.2
 # (PAM_PERM_DENIED), but that is library behavior, not a promise, and
 # pam_deny makes it explicit.
+#
+# The stack is checked as a new one right before it is written
+# (pam_stack_publish_locked): it includes system-local-login, which must be
+# there and read as libpam reads it, with every stack it includes.
 setup_lock_face_pam() {
   echo "Configuring lock screen for face authentication..."
-  if ! pam_stack_locked pam_stack_write "$lock_face_pam" "$lock_face_stack"; then
+  if ! pam_stack_locked pam_stack_publish_locked "$lock_face_pam" "$lock_face_stack"; then
     echo -e "\e[31mThe lock screen's face service could not be written.\e[0m"
     return 1
   fi
@@ -258,7 +262,14 @@ closing_note() {
 # includes may hold a pam_faceauth or pam_u2f line, which no edit here
 # would see or change. Then a key line setup cannot carry over exactly (a
 # word it does not mirror, another key file or control, a second key line)
-# stops it. Any of these stops setup with status 2, with the stack named.
+# stops it. Last, the change itself is made to sudo and polkit-1 as a pair
+# without writing anything, exactly as the write step would make it, and
+# the stacks as they would stand are checked again (pam_stack_pair_problem):
+# a polkit-1 that includes sudo, or a sudo that includes polkit-1, stops
+# here rather than after sudo is written. The lock screen's stacks are
+# checked there too, as new stacks, with system-local-login and every
+# stack it includes. Any of these stops setup with status 2, with the
+# stack named.
 check_key_lines() {
   local file problems
   for file in /etc/pam.d/sudo /etc/pam.d/polkit-1; do
@@ -293,6 +304,13 @@ check_key_lines() {
       exit 2
     fi
   done
+  if problems=$(pam_stack_pair_problem /etc/pam.d/sudo face "$face_line" /etc/pam.d/polkit-1 face "$polkit_face_line" "$polkit_stack" \
+    "$lock_face_pam" "$lock_face_stack" /etc/pam.d/omarchy-lock-fido2 "$pam_stack_key_lane_stack"); then
+    echo -e "\e[31mThis setup cannot change sudo and polkit-1 together as it would change them, or write the lock screen's stacks:\e[0m" >&2
+    printf '  %s\n' "$problems" >&2
+    echo "Keep sudo and polkit-1 from including each other, and make every stack the lock screen's stacks include (system-local-login, and the stacks it includes) a readable regular file of plain lines; then run this setup again." >&2
+    exit 2
+  fi
 }
 
 # The IR capture node faceauth reads its frames from, locked to root (Mike's
@@ -346,6 +364,10 @@ setup_face() {
     echo "Installing face authentication..."
     omarchy-pkg-add omarchy-faceauth
   fi
+  # Hyprland binds the walk-away shortcut (default/hypr/bindings/faceauth.lua)
+  # only where the faceauth program is installed, and reads that when it
+  # loads its config, so it reloads now that the package is there.
+  omarchy-restart-hyprctl
 
   # The daemon refuses every attempt on a camera it cannot open or whose
   # illuminator it cannot switch (the stock ov7251 driver has no strobe
