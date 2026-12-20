@@ -680,3 +680,46 @@ grep -q "takes the key through face authentication, which is not set up" "$test_
 [[ $(head -n 1 "$pamd/sudo") == "$u2f_sudo" ]] && (( $(grep -c pam_u2f "$pamd/sudo") == 1 )) && ! grep -q pam_faceauth "$pamd/sudo" || fail "stock Omarchy without face keeps its own pam_u2f line" "$(cat "$pamd/sudo")"
 grep -Fxq $'sudo\trm\t-f\t--\t'"$pamd/omarchy-lock-fido2" "$calls" || fail "the lane is removed under the lock" "$(cat "$calls")"
 pass "with face set up the lock screen takes the key through the daemon's key-unlock lane, never pam_u2f; a pam_u2f line it cannot take over stops setup; no face means no lane"
+
+# Regression (round 8, 8-X-15): the preflight checks every stack sudo and
+# polkit-1 include or substack, for both files, before either is written. A
+# missing child under either stops setup with 2 and nothing written, even
+# though the face line found in the parent file answers the consent check;
+# a healthy chain writes sudo, polkit-1 and the lock screen's key lane.
+(
+  source "$omarchy_tree/install/helpers/pam-stack.sh"
+  pam_stack_locked() { "$@"; }
+  bad=""
+  face='auth      sufficient pam_faceauth.so socket=/run/faceauth/sock consent'
+  for how in include substack; do
+    for scenario in missing-sudo missing-polkit healthy; do
+      d="$test_tmp/x15-$how-$scenario"
+      mkdir -p "$d"
+      sed -e "s|/etc/pam.d|$d|g" -e "s|/etc/fido2|$d/registration|g" "$setup" >"$d/copy"
+      eval "$(sed -n '/^write_u2f_line() {$/,/^}$/p; /^setup_lock_pam() {$/,/^}$/p; /^check_key_lines() {$/,/^}$/p; /^setup_pam_config() {$/,/^}$/p' "$d/copy")"
+      pam_stack_write() {
+        case "$1" in "$d/sudo"|"$d/polkit-1"|"$d/omarchy-lock-fido2") ;; *) return 2 ;; esac
+        printf '%s\n' "${1##*/}" >>"$d/writes"
+        printf '%s\n' "$2" >"$1"
+      }
+      printf 'auth required pam_unix.so\n' >"$d/shared"
+      printf 'face\n' >"$d/omarchy-lock-face"
+      : >"$d/writes"
+      for stack in sudo polkit-1; do
+        child=shared
+        [[ $scenario == "missing-${stack%-1}" ]] && child=absent
+        printf '%s\nauth %s %s\n' "$face" "$how" "$child" >"$d/$stack"
+      done
+      chk=0; (check_key_lines) >/dev/null 2>&1 || chk=$?
+      rc=0; (set -e; setup_pam_config) >/dev/null 2>&1 || rc=$?
+      writes=$(paste -sd, "$d/writes")
+      if [[ $scenario == healthy ]]; then
+        [[ $chk == 0 && $rc == 0 && $writes == sudo,polkit-1,omarchy-lock-fido2 ]] || bad+="$how $scenario: preflight=$chk setup_pam_config=$rc writes=$writes; "
+      else
+        [[ $chk == 2 && $rc == 2 && -z $writes ]] || bad+="$how $scenario: preflight=$chk setup_pam_config=$rc writes=$writes; "
+      fi
+    done
+  done
+  [[ -z $bad ]] || fail "FIDO2 setup checks every included stack of both files before writing either" "$bad"
+)
+pass "FIDO2 setup checks every included stack of both files before writing either"

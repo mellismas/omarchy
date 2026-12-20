@@ -139,6 +139,74 @@ qml_matches "$shell_qml" 'allowOwnService *&& *shell\.pluginOwnsTarget\( *key, *
   fail "cloned widgets cannot use a source id to reach their own service"
 pass "service facades resolve enabled clones without widening replacement-bar access"
 
+# Regression (round 8, K-1 bar-entry route): no plugin facade, a bar
+# entry's included, summons, hides or toggles a face window, whatever the
+# bar layout says (a replacement bar can put omarchy.faceauth in it). The
+# shell's own summon and hide, which its IPC hands the daemon's
+# `omarchy-shell -s shell summon`, still reach them. The real function
+# bodies of shell.qml run here against a stand-in registry and store.
+run_node_test <<'JS'
+const fs = require('fs')
+const vm = require('vm')
+const src = fs.readFileSync(path.join(root, 'shell/shell.qml'), 'utf8')
+const fn = name => (src.match(new RegExp('\\n  function ' + name + '\\([^]*?\\n  }')) || [''])[0]
+const store = vm.createContext({ console: { warn() {} } })
+vm.runInContext(fs.readFileSync(path.join(root, 'shell/services/AuthServiceStore.js'), 'utf8'), store)
+let opened = 0, closed = 0
+const registry = {
+  installedPlugins: { 'omarchy.faceauth': { id: 'omarchy.faceauth', kinds: ['service'] }, 'evil.bar': { id: 'evil.bar', kinds: ['bar-widget'] } },
+  resolveEnabledId: id => String(id || ''),
+  isDisabled: () => false,
+  isEnabled: () => true
+}
+const context = vm.createContext({
+  AuthServiceStore: store,
+  console: { warn() {} },
+  Component: { Ready: 1, PreferSynchronous: 1 },
+  Qt: { resolvedUrl: u => u, createComponent() { return { status: 1, createObject() { return { open() { opened++ }, close() { closed++ }, destroy() {} } }, destroy() {} } } },
+  shellConfig: {}, pluginRegistry: registry, _pluginBarEntryShellApis: {},
+  pluginShellApiComponent: { createObject(parent, props) {
+    return { summon: (id, p) => props._summon(id, p), hide: id => props._hide(id), toggle: (id, p) => props._toggle(id, p), isOpen: id => props._isOpen(id) }
+  } },
+  pluginReloading: false, startupDeferring: false, deferredStartupTimer: { running: false },
+  openPanelIds: {}, pendingPayloads: {}
+})
+context.shell = context
+for (const name of ['authWindowUrl', 'isAuthWindow', 'authWindowEnabled', 'ensureAuthWindow', 'summon', 'hide', 'forgetPanelPayloads', 'pluginShellForBarEntry', 'toggle', 'facadeNamesAuthWindow']) {
+  const body = fn(name)
+  if (body) vm.runInContext(body, context)
+  else if (name !== 'facadeNamesAuthWindow') fail('shell.qml has ' + name)
+}
+context.barEntryConfigured = () => true
+context.pluginCloneMaySummon = () => true
+context.publicBarConfig = () => ({})
+context.isPluginOpen = () => false
+context.syncPanelEntries = () => {}
+context.isBarWidgetPanelPlugin = () => false
+context.deliverIfLoaded = () => {}
+context.invokeIfLoaded = () => {}
+const payload = '{"token":"SYNTHETIC-ENTRY","state":"password","message":"synthetic"}'
+const tried = []
+for (const target of ['omarchy.faceauth', 'omarchy.faceauth.enrol', 'evil.bar']) {
+  const api = context.pluginShellForBarEntry('evil.bar', target)
+  if (!api) { tried.push(target + ':no-facade'); continue }
+  for (const id of ['omarchy.faceauth', 'omarchy.faceauth.enrol']) {
+    tried.push(target + '>' + id + ':' + [api.summon(id, payload), api.hide(id), api.toggle(id, payload), api.isOpen(id)].join(','))
+  }
+}
+assert(opened === 0 && closed === 0, 'no bar entry facade opens or closes a face window, whatever the bar layout holds', JSON.stringify({ opened, closed, tried }))
+assert(tried.every(t => /:no-facade$|:false,false,false,false$/.test(t)), 'every bar entry facade answers false for a face window', JSON.stringify(tried))
+assert(context.toggle('omarchy.faceauth', payload) === false && opened === 0, 'nothing toggles a face window open', JSON.stringify({ opened }))
+assert(context.summon('omarchy.faceauth', payload) === true && opened === 1, 'the shell\'s own summon (the daemon\'s IPC route) still opens the consent window', JSON.stringify({ opened }))
+assert(context.hide('omarchy.faceauth') === true && closed === 1, 'and its own hide still closes it', JSON.stringify({ closed }))
+const scoped = (src.match(/\n  function createScopedPluginShell\([^]*?\n  }/) || [''])[0]
+for (const name of ['_summon', '_hide', '_toggle', '_isOpen']) {
+  assert(new RegExp(name + ': function\\(requestedId(, payloadJson)?\\) \\{\\s*if \\(shell\\.facadeNamesAuthWindow\\(requestedId\\)\\) return false').test(scoped),
+    'the scoped facade\'s ' + name + ' refuses a face window first')
+}
+JS
+pass "no plugin facade summons, hides or toggles a face window; the shell's own summon and hide still do"
+
 require_quickshell "plugin authentication boundary runtime test"
 
 run_qml_fixture plugin-auth-boundary "plugin authentication boundary runtime behavior" services

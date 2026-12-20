@@ -231,11 +231,25 @@ case "${1:-}" in
       busy) echo '{"result":"error","message":"busy"}' >&2; exit 1 ;;
     esac
     ;;
+  presence)
+    # `presence mode`, the read the walk-away widget makes: unanswered for
+    # the first TEST_MODE_FAILS reads (a daemon still starting), then the
+    # state. Any other presence call fails with TEST_PRESENCE=fail.
+    if [[ ${2:-} == mode ]]; then
+      n=0
+      [[ -f $TEST_LOG.modes ]] && n=$(<"$TEST_LOG.modes")
+      echo $((n + 1)) >"$TEST_LOG.modes"
+      (( n >= ${TEST_MODE_FAILS:-0} )) || exit 1
+      echo '{"presence":{"mode":"default","watching":true}}'
+      exit 0
+    fi
+    [[ ${TEST_PRESENCE:-ok} == ok ]]
+    ;;
   *) : ;;
 esac
 SH
 
-for cmd in omarchy-pkg-add omarchy-pkg-drop systemctl omarchy-bar omarchy-plugin-disable; do
+for cmd in omarchy-pkg-add omarchy-pkg-drop systemctl omarchy-bar omarchy-plugin-disable omarchy-shell; do
   cat >"$stub_bin/$cmd" <<SH
 #!/bin/bash
 
@@ -429,6 +443,13 @@ pass "setup writes no PAM service when the verification scan does not match"
 rm -f "$pamd/omarchy-lock-face"
 run_script "$setup" present ok match || fail "setup succeeds with a camera, an enrollment and a match" "$(cat "$calls")"
 grep -q $'omarchy-bar\tput\tomarchy.faceauth.presence\t--before\tomarchy.power' "$calls" || fail "setup puts the walk-away widget on the bar after the match" "$(cat "$calls")"
+# Regression (round 8, K-4): enrollment can turn the watch on for the user,
+# so the widget, which reads the daemon only every five minutes, is told to
+# read again once it is on the bar, after the daemon answers a read.
+put_line=$(grep -n $'^omarchy-bar\tput' "$calls" | head -1 | cut -d: -f1)
+refresh_line=$(grep -nx $'omarchy-shell\t-q\tomarchy.faceauth.presence\trefresh' "$calls" | head -1 | cut -d: -f1)
+read_line=$(grep -nx $'faceauth\tpresence\tmode' "$calls" | tail -1 | cut -d: -f1)
+[[ -n $put_line && -n $refresh_line && -n $read_line ]] && (( put_line < read_line && read_line < refresh_line )) || fail "setup refreshes the walk-away widget after putting it on the bar, once the daemon answers" "$(cat "$calls")"
 enrol_line=$(grep -n $'faceauth\tenroll' "$calls" | head -1 | cut -d: -f1)
 write_line=$(grep -n $'sudo\tinstall\t-m\t644' "$calls" | head -1 | cut -d: -f1)
 [[ -n $write_line ]] && (( enrol_line < write_line )) || fail "the PAM service is written only after enrollment" "$(cat "$calls")"
@@ -1117,10 +1138,37 @@ pass "setup closes with the walk-away controls, and only after a verified enroll
 # keep the saved away times.
 run_script "$setup" present ok match --gestures || fail "setup --gestures succeeds" "$(cat "$out")"
 [[ $(cat "$calls") == $'sudo\tfaceauth\tcalibrate\t--user\t'"$USER"$'\t--guided\nfaceauth\tcalibrate\t--user\t'"$USER"$'\t--guided' ]] || fail "--gestures runs the guided calibration for the user and nothing else" "$(cat "$calls")"
+# Then the walk-away widget is refreshed (round 8, K-4): the daemon's read
+# first, as the widget will make it, then the shell's best-effort refresh.
+refresh_calls=$'\nfaceauth\tpresence\tmode\nomarchy-shell\t-q\tomarchy.faceauth.presence\trefresh'
 for v in on off; do
+  rm -f "$calls.modes"
   run_script "$setup" present ok match --walk-away "$v" || fail "setup --walk-away $v succeeds" "$(cat "$out")"
-  [[ $(cat "$calls") == $'sudo\tfaceauth\tpresence\t'"$v"$'\t--user\t'"$USER"$'\nfaceauth\tpresence\t'"$v"$'\t--user\t'"$USER" ]] || fail "--walk-away $v switches the watch $v for the user and nothing else" "$(cat "$calls")"
+  [[ $(cat "$calls") == $'sudo\tfaceauth\tpresence\t'"$v"$'\t--user\t'"$USER"$'\nfaceauth\tpresence\t'"$v"$'\t--user\t'"$USER""$refresh_calls" ]] || fail "--walk-away $v switches the watch $v for the user, then refreshes the widget, and nothing else" "$(cat "$calls")"
 done
+# The restart returns before the new daemon listens, and a read nobody
+# answers hides the widget, so the refresh waits for the daemon to answer
+# one, up to twenty reads half a second apart, and goes anyway after that.
+# A switch that fails refreshes nothing and fails the command.
+rm -f "$calls.modes"
+TEST_MODE_FAILS=2 run_script "$setup" present ok match --walk-away on || fail "setup --walk-away on succeeds while the daemon restarts" "$(cat "$out")"
+reads=$(grep -cx $'faceauth\tpresence\tmode' "$calls") || reads=0
+[[ $reads == 3 && $(tail -1 "$calls") == $'omarchy-shell\t-q\tomarchy.faceauth.presence\trefresh' ]] || fail "the widget is refreshed only once the restarted daemon answers a read" "$(cat "$calls")"
+sleep_bin="$test_tmp/sleep-bin"
+mkdir -p "$sleep_bin"
+printf '#!/bin/bash\nprintf "sleep\\t%%s\\n" "$*" >>"$TEST_LOG"\n' >"$sleep_bin/sleep"
+chmod +x "$sleep_bin/sleep"
+rm -f "$calls.modes"
+PATH="$sleep_bin:$PATH" TEST_MODE_FAILS=99 run_script "$setup" present ok match --walk-away off || fail "setup --walk-away off succeeds with a daemon that never answers" "$(cat "$out")"
+reads=$(grep -cx $'faceauth\tpresence\tmode' "$calls") || reads=0
+sleeps=$(grep -cx $'sleep\t0.5' "$calls") || sleeps=0
+[[ $reads == 20 && $sleeps == 19 && $(tail -1 "$calls") == $'omarchy-shell\t-q\tomarchy.faceauth.presence\trefresh' ]] || fail "the wait for the daemon is bounded at twenty reads, and the refresh goes after it" "reads=$reads sleeps=$sleeps $(tail -3 "$calls")"
+rm -f "$calls.modes"
+TEST_PRESENCE=fail run_script "$setup" present ok match --walk-away on && fail "a walk-away switch the daemon refuses fails the command"
+! grep -q $'presence\tmode\|^omarchy-shell' "$calls" || fail "a failed switch refreshes nothing" "$(cat "$calls")"
+TEST_PRESENCE=fail run_script "$setup" present ok match --away-time 30 && fail "an away time the daemon refuses fails the command"
+! grep -q '^omarchy-shell' "$calls" || fail "a failed away time save refreshes nothing" "$(cat "$calls")"
+pass "the walk-away and time flags refresh the walk-away widget once the daemon answers, and only after a change it took"
 run_script "$setup" present ok match --bogus && fail "an unknown flag is refused"
 [[ ! -s $calls ]] || fail "an unknown flag runs nothing" "$(cat "$calls")"
 pass "the menu's gesture, Enable and Disable rows run through the setup command"
@@ -1169,11 +1217,11 @@ pass "setup --add enrolls another look under a sanitized label and writes no PAM
 # is refused.
 for v in never 20 30 60; do
   run_script "$setup" present ok match --away-time "$v" || fail "setup --away-time $v succeeds" "$(cat "$out")"
-  [[ $(cat "$calls") == $'sudo\tfaceauth\tpresence\taway-time\t--default\t'"$v"$'\nfaceauth\tpresence\taway-time\t--default\t'"$v" ]] || fail "--away-time $v saves the default-mode away time and nothing else" "$(cat "$calls")"
+  [[ $(cat "$calls") == $'sudo\tfaceauth\tpresence\taway-time\t--default\t'"$v"$'\nfaceauth\tpresence\taway-time\t--default\t'"$v""$refresh_calls" ]] || fail "--away-time $v saves the default-mode away time, refreshes the widget, and nothing else" "$(cat "$calls")"
 done
 for v in 20 30 60; do
   run_script "$setup" present ok match --secure-away-time "$v" || fail "setup --secure-away-time $v succeeds" "$(cat "$out")"
-  [[ $(cat "$calls") == $'sudo\tfaceauth\tpresence\taway-time\t--secure\t'"$v"$'\nfaceauth\tpresence\taway-time\t--secure\t'"$v" ]] || fail "--secure-away-time $v saves the secure-mode away time and nothing else" "$(cat "$calls")"
+  [[ $(cat "$calls") == $'sudo\tfaceauth\tpresence\taway-time\t--secure\t'"$v"$'\nfaceauth\tpresence\taway-time\t--secure\t'"$v""$refresh_calls" ]] || fail "--secure-away-time $v saves the secure-mode away time, refreshes the widget, and nothing else" "$(cat "$calls")"
 done
 for bad in "--walk-away 20" "--walk-away 30" "--walk-away 60" "--walk-away 45" "--walk-away never" "--walk-away enable" "--walk-away" "--walk-away on off" "--away-time 45" "--away-time 200" "--away-time 0" "--away-time none" "--away-time" "--away-time 20 30" "--secure-away-time never" "--secure-away-time 45" "--secure-away-time 0" "--secure-away-time" "--secure-away-time 20 30"; do
   read -ra bad_args <<<"$bad"
@@ -1187,11 +1235,11 @@ pass "the away time flags take exactly the menu's choices and save one time each
 # on` or `off`, so the walk-away lock stays as it was.
 for v in never 240 120 60 30 10 5 2 1; do
   run_script "$setup" present ok match --obscured-face-lock "$v" || fail "setup --obscured-face-lock $v succeeds" "$(cat "$out")"
-  [[ $(cat "$calls") == $'sudo\tfaceauth\tpresence\tobscured-lock\t--default\t'"$v"$'\nfaceauth\tpresence\tobscured-lock\t--default\t'"$v" ]] || fail "--obscured-face-lock $v saves the default-mode time and nothing else" "$(cat "$calls")"
+  [[ $(cat "$calls") == $'sudo\tfaceauth\tpresence\tobscured-lock\t--default\t'"$v"$'\nfaceauth\tpresence\tobscured-lock\t--default\t'"$v""$refresh_calls" ]] || fail "--obscured-face-lock $v saves the default-mode time, refreshes the widget, and nothing else" "$(cat "$calls")"
 done
 for v in 10 5 2 1; do
   run_script "$setup" present ok match --secure-obscured-face-lock "$v" || fail "setup --secure-obscured-face-lock $v succeeds" "$(cat "$out")"
-  [[ $(cat "$calls") == $'sudo\tfaceauth\tpresence\tobscured-lock\t--secure\t'"$v"$'\nfaceauth\tpresence\tobscured-lock\t--secure\t'"$v" ]] || fail "--secure-obscured-face-lock $v saves the secure-mode time and nothing else" "$(cat "$calls")"
+  [[ $(cat "$calls") == $'sudo\tfaceauth\tpresence\tobscured-lock\t--secure\t'"$v"$'\nfaceauth\tpresence\tobscured-lock\t--secure\t'"$v""$refresh_calls" ]] || fail "--secure-obscured-face-lock $v saves the secure-mode time, refreshes the widget, and nothing else" "$(cat "$calls")"
 done
 for bad in "--obscured-face-lock 45" "--obscured-face-lock 0" "--obscured-face-lock none" "--obscured-face-lock" "--obscured-face-lock never 5" "--secure-obscured-face-lock 20" "--secure-obscured-face-lock never" "--secure-obscured-face-lock 0" "--secure-obscured-face-lock" "--hidden-hold none"; do
   read -ra bad_args <<<"$bad"
@@ -1391,6 +1439,7 @@ pass "the lister skips non-regular FIFO nodes promptly"
 # contain pam_faceauth.so/pam_u2f.so) and refuses non-regular FIFO files promptly.
 sx_tmp="$test_tmp/sx-pam"
 mkdir -p "$sx_tmp"
+cp "$test_tmp/system-auth" "$sx_tmp/system-auth"
 (
   source "$ROOT/install/helpers/pam-stack.sh"
   face='auth      sufficient pam_faceauth.so socket=/run/faceauth/sock consent'
@@ -1704,3 +1753,137 @@ PAM
   [[ -z $bad ]] || fail "pam_stack_has_line answers for the stack as PAM runs it, includes and substacks followed" "$bad"
 )
 pass "pam_stack_has_line follows auth includes and substacks, and cannot tell where it cannot follow them"
+
+# Regression (round 8, SX-8 brackets, SC-1, SC-2): libpam takes the brackets
+# off any field (`[auth]`, `[include]`, `[pam_u2f.so]` all run) and reads a
+# line only up to a NUL byte. Where the checks here would read a line
+# differently from libpam, they cannot tell (2), the key lane is not
+# written, and render and landed refuse the stack; a control of key=value
+# actions, as Arch's system-auth has, stays readable.
+(
+  source "$ROOT/install/helpers/pam-stack.sh"
+  d="$test_tmp/sc1"
+  mkdir -p "$d"
+  bad=""
+  printf 'auth optional pam_exec.so quiet /usr/bin/true\nauth required pam_permit.so\n' >"$d/inc"
+  printf 'auth sufficient pam_u2f.so cue\n' >"$d/u2f"
+  row() {
+    local rc=0
+    printf '%b\n' "$2" >"$d/case"
+    pam_stack_has_line "$d/case" "$3" ${4:+"$4"} 2>/dev/null || rc=$?
+    (( rc == $5 )) || bad+="'$1': rc=$rc, want $5; "
+  }
+  row '[auth] optional pam_exec' '[auth] optional pam_exec.so quiet /usr/bin/true' pam_exec "" 2
+  row '[-auth] optional pam_exec' '[-auth] optional pam_exec.so quiet /usr/bin/true' pam_exec "" 2
+  row 'auth optional [pam_exec.so]' 'auth optional [pam_exec.so] quiet /usr/bin/true' pam_exec "" 2
+  row 'auth [include] inc' 'auth [include] inc' pam_exec "" 2
+  row 'auth [substack] inc' 'auth [substack] inc\nauth required pam_permit.so' pam_exec "" 2
+  row '[auth] include inc' '[auth] include inc' pam_exec "" 2
+  row 'auth include [inc]' 'auth include [inc]' pam_exec "" 2
+  row 'auth required pam_deny.so<NUL>x' 'auth required pam_deny.so\0x\nauth required pam_permit.so' pam_deny "" 2
+  row 'auth include inc<NUL>x' 'auth include inc\0x' pam_exec "" 2
+  row '[auth] sufficient pam_u2f.so' '[auth] sufficient pam_u2f.so cue authfile=/etc/fido2/fido2' pam_u2f "" 2
+  row 'auth sufficient [pam_u2f.so]' 'auth sufficient [pam_u2f.so] cue' pam_u2f "" 2
+  row 'auth [include] u2f' 'auth [include] u2f' pam_u2f "" 2
+  row 'auth sufficient pam_u2f.so<NUL>x' 'auth sufficient pam_u2f.so\0x cue' pam_u2f "" 2
+  row '[consent]' 'auth sufficient pam_faceauth.so socket=/run/faceauth/sock [consent]' pam_faceauth consent 2
+  row '[key-fallback]' 'auth sufficient pam_faceauth.so socket=/run/faceauth/sock [key-fallback]' pam_faceauth key-fallback 2
+  row 'a key=value control' 'auth [success=1 default=bad] pam_unix.so try_first_pass' pam_unix "" 0
+  row 'a plain line' 'auth optional pam_exec.so quiet /usr/bin/true' pam_exec "" 0
+  row 'brackets in a session line' 'session optional pam_exec.so [a b]\nauth optional pam_exec.so quiet' pam_exec "" 0
+
+  line='auth      sufficient pam_faceauth.so socket=/run/faceauth/sock consent'
+  for text in '[auth] sufficient pam_u2f.so cue authfile=/etc/fido2/fido2' 'auth sufficient [pam_u2f.so] cue' 'auth sufficient pam_u2f.so cue authfile=/etc/fido2/fido2\0x' 'auth [include] u2f'; do
+    printf '%b\nauth required pam_unix.so\n' "$text" >"$d/stack"
+    for mode in face fido2 unfido2 unface; do
+      rc=0; pam_stack_render "$d/stack" "$mode" "$line" >/dev/null 2>&1 || rc=$?
+      (( rc != 0 )) || bad+="render $mode accepted '$text'; "
+    done
+  done
+  old=$'[auth] sufficient pam_u2f.so cue authfile=/etc/fido2/fido2\nauth required pam_unix.so'
+  printf '%s\n' "$old" >"$d/stack"
+  rc=0; pam_stack_landed face "$line" "$old" "$line"$'\n'"$old" "$d/stack" || rc=$?
+  (( rc != 0 )) || bad+="landed accepted a bracketed type; "
+
+  writes="$test_tmp/sc1-writes"
+  pam_stack_write() { echo "write $1" >>"$writes"; }
+  pam_stack_remove_locked() { echo "remove $1" >>"$writes"; return 1; }
+  printf 'face\n' >"$d/lock-face"
+  printf '%s\nauth required pam_unix.so\n' 'auth      sufficient pam_faceauth.so socket=/run/faceauth/sock key-fallback cue' >"$d/sudo"
+  for text in '[auth] sufficient pam_u2f.so cue' 'auth sufficient [pam_u2f.so] cue' 'auth [include] u2f' 'auth sufficient pam_u2f.so\0x cue'; do
+    printf '%b\nauth required pam_unix.so\n' "$text" >"$d/polkit-1"
+    : >"$writes"
+    rc=0; pam_stack_key_lane_locked "$d/lane" "$d/lock-face" "$d/sudo" "$d/polkit-1" 2>/dev/null || rc=$?
+    (( rc == 2 )) && ! grep -q '^write' "$writes" || bad+="key lane rc=$rc for polkit-1 '$text'; "
+  done
+  [[ -z $bad ]] || fail "a line libpam reads differently (a bracket outside a control field, a NUL byte) is cannot tell, and no edit takes it" "$bad"
+)
+pass "a line libpam reads differently (a bracket outside a control field, a NUL byte) is cannot tell, and no edit takes it"
+
+# Regression (round 8, SX-10): render and landed validate an edit against
+# the stack as libpam runs it. A stack whose auth include or substack
+# names one with a pam_faceauth or pam_u2f line, which no edit here would
+# see or change, or one it cannot read, is refused in every mode; the
+# included stack is never edited. Arch's sudo and polkit-1, including a
+# system-auth with neither module, still take every edit.
+(
+  source "$ROOT/install/helpers/pam-stack.sh"
+  d="$test_tmp/sx10"
+  mkdir -p "$d"
+  bad=""
+  cp "$test_tmp/system-auth" "$d/system-auth"
+  line='auth      sufficient pam_faceauth.so socket=/run/faceauth/sock consent'
+  for how in include substack; do
+    printf 'auth %s child\nauth required pam_unix.so\n' "$how" >"$d/sudo"
+    old=$(<"$d/sudo")
+    for child in 'auth sufficient pam_faceauth.so socket=/run/faceauth/sock' 'auth sufficient pam_u2f.so cue authfile=/etc/fido2/fido2' 'auth sufficient pam_faceauth.so socket=/run/faceauth/sock key-fallback cue' absent; do
+      rm -f "$d/child"
+      [[ $child == absent ]] || printf '%s\n' "$child" >"$d/child"
+      before=$(cat "$d/child" 2>/dev/null || true)
+      for mode in face fido2 unfido2 unface; do
+        rc=0; pam_stack_render "$d/sudo" "$mode" "$line" >/dev/null 2>&1 || rc=$?
+        (( rc != 0 )) || bad+="render $mode accepted $how of '$child'; "
+      done
+      rc=0; pam_stack_landed face "$line" "$old" "$line"$'\n'"$old" "$d/sudo" || rc=$?
+      (( rc != 0 )) || bad+="landed accepted $how of '$child'; "
+      rc=0; problem=$(pam_stack_included_problem "$d/sudo") || rc=$?
+      (( rc == 0 )) && [[ $problem == "$d/child "* ]] || bad+="included_problem rc=$rc '$problem' for $how of '$child'; "
+      [[ $(cat "$d/child" 2>/dev/null || true) == "$before" ]] || bad+="child edited; "
+    done
+  done
+  printf 'auth include system-auth\naccount include system-auth\n' >"$d/sudo"
+  rc=0; new=$(pam_stack_render "$d/sudo" face "$line") || rc=$?
+  (( rc == 0 )) && [[ $new == "$line"$'\nauth include system-auth\naccount include system-auth' ]] || bad+="the Arch-style stack does not take the face line (rc=$rc); "
+  rc=0; pam_stack_landed face "$line" "$(<"$d/sudo")" "$new" "$d/sudo" || rc=$?
+  (( rc == 0 )) || bad+="landed refuses the Arch-style stack (rc=$rc); "
+  rc=0; pam_stack_included_problem "$d/sudo" >/dev/null || rc=$?
+  (( rc == 1 )) || bad+="included_problem finds one in the Arch-style stack (rc=$rc); "
+  [[ -z $bad ]] || fail "render and landed refuse a stack whose includes hold a pam_faceauth or pam_u2f line or cannot be read, and never edit them" "$bad"
+)
+pass "render and landed refuse a stack whose includes hold a pam_faceauth or pam_u2f line or cannot be read, and never edit them"
+
+# Regression (round 8, 8-X-15 for face setup): every stack sudo and
+# polkit-1 include is checked before either is changed, and before
+# anything is installed. A child holding a pam_u2f line, or missing, stops
+# setup with 2 and the stacks as they were. Face removal checks the same
+# before it changes anything, and stops with 1.
+for child in 'auth sufficient pam_u2f.so cue authfile=/etc/fido2/fido2' absent; do
+  rm -f "$pamd/child" "$pamd/polkit-1" "$pamd/omarchy-lock-face"
+  [[ $child == absent ]] || printf '%s\n' "$child" >"$pamd/child"
+  printf 'auth include child\nauth include system-auth\n' >"$pamd/sudo"
+  rc=0; keep_pam=1 run_script "$setup" present ok match || rc=$?
+  (( rc == 2 )) || fail "face setup stops with 2 when sudo includes '$child'" "rc=$rc $(cat "$out")"
+  grep -q 'cannot be changed by this setup' "$out" && grep -q "$pamd/child" "$out" || fail "face setup names the included stack" "$(cat "$out")"
+  ! grep -q 'omarchy-pkg-add\|sudo.*install' "$calls" || fail "face setup installs and writes nothing for an include it cannot change around" "$(cat "$calls")"
+  [[ $(cat "$pamd/sudo") == $'auth include child\nauth include system-auth' && ! -e $pamd/polkit-1 ]] || fail "face setup leaves the stacks as they were" "$(cat "$pamd/sudo")"
+done
+printf 'auth sufficient pam_u2f.so cue authfile=/etc/fido2/fido2\n' >"$pamd/child"
+printf '%s\nauth include child\nauth include system-auth\n' 'auth      sufficient pam_faceauth.so socket=/run/faceauth/sock consent' >"$pamd/sudo"
+before_sudo=$(cat "$pamd/sudo")
+rc=0; keep_pam=1 TEST_PKG=present run_script "$remove" present ok match || rc=$?
+(( rc == 1 )) || fail "face removal stops with 1 when sudo includes a stack with a pam_u2f line" "rc=$rc $(cat "$out")"
+grep -q "$pamd/child" "$out" || fail "face removal names the included stack" "$(cat "$out")"
+[[ $(cat "$pamd/sudo") == "$before_sudo" ]] && ! grep -q 'omarchy-pkg-drop' "$calls" || fail "face removal changes nothing" "$(cat "$calls")"
+rm -f "$pamd/child"
+printf 'auth include system-auth\n' >"$pamd/sudo"
+pass "face setup and removal check every included stack before changing anything"

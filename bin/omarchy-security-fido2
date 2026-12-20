@@ -96,9 +96,21 @@ session   include system-auth'
 # it stops face setup (install/helpers/pam-stack.sh). Without face, stock
 # Omarchy's own rules stand. A stack it cannot tell about (one that is not
 # a regular file, cannot be read, or has a continued line, or includes one
-# such) stops it too.
+# such) stops it too. Every stack either file includes is checked for both
+# files before either is changed: one it cannot read, or one with a
+# pam_faceauth or pam_u2f line of its own, which no edit here would see or
+# change (install/helpers/pam-stack.sh), stops setup before anything is
+# written, not between sudo and polkit-1.
 check_key_lines() {
   local file problems status
+  for file in /etc/pam.d/sudo /etc/pam.d/polkit-1; do
+    if problems=$(pam_stack_included_problem "$file"); then
+      echo -e "\e[31m${file##*/}, or a stack it includes, cannot be changed by this setup:\e[0m" >&2
+      printf '  %s\n' "$problems" >&2
+      echo "Make each stack $file includes a readable regular file, and keep pam_faceauth and pam_u2f lines out of them (setup writes those in $file itself); then run this setup again." >&2
+      exit 2
+    fi
+  done
   for file in /etc/pam.d/sudo /etc/pam.d/polkit-1; do
     status=0
     pam_stack_has_line "$file" pam_faceauth consent || status=$?
@@ -283,9 +295,28 @@ remove_pam_config() {
   fi
 }
 
+# Removal changes sudo's and polkit's own stacks, never one they include:
+# an included stack serves every service that includes it. A FIDO2 line in
+# such a stack (which --active counts), any other line of a module these
+# edits manage there, or an included stack it cannot read, stops removal
+# before anything changes, with the stack named, so --disable never says
+# FIDO2 is gone while --active still finds it.
+check_included_key_lines() {
+  local file problem
+  for file in /etc/pam.d/sudo /etc/pam.d/polkit-1; do
+    if problem=$(pam_stack_included_problem "$file"); then
+      echo -e "\e[31mFIDO2 authentication was not removed: ${file##*/} includes a stack removal does not change.\e[0m" >&2
+      printf '  %s\n' "$problem" >&2
+      echo "Take the line out of that stack by hand (it serves every service that includes it), or make it readable; then run this again." >&2
+      exit 1
+    fi
+  done
+}
+
 remove_fido2() {
   echo -e "\e[32mRemoving FIDO2 device from authentication.\n\e[0m"
 
+  check_included_key_lines
   remove_pam_config
 
   # -d follows symlinks, so a dangling link at /etc/fido2 would survive this and

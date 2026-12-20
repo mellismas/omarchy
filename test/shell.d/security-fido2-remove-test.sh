@@ -15,6 +15,10 @@ pamd="$test_tmp/pam.d"
 lock_pam="$pamd/omarchy-lock-fido2"
 remove_copy="$test_tmp/remove.sh"
 mkdir -p "$stub_bin" "$pamd"
+# The stacks here include system-auth, and the PAM edits refuse a stack
+# whose includes they cannot read, so the scratch tree has one, as a
+# machine does, with no line of a module the edits manage.
+printf '#%%PAM-1.0\nauth       [success=1 default=bad]     pam_unix.so          try_first_pass nullok\nauth       required                    pam_deny.so\naccount    required                    pam_unix.so\n' >"$pamd/system-auth"
 
 cleanup() {
   rm -rf "$test_tmp"
@@ -379,3 +383,33 @@ rc=0
 ) >/dev/null 2>&1 || rc=$?
 (( rc == 2 )) || fail "a stack pam_stack_has_line cannot tell about stops FIDO2 setup with 2" "rc=$rc"
 pass "a stack the face check cannot tell about stops FIDO2 setup"
+
+# Regression (round 8, 8-X-16): --active follows auth includes and
+# substacks, and removal edits only sudo's and polkit's own stacks, never a
+# stack they include, which serves every service that includes it. A FIDO2
+# line in an included stack stops --disable before anything changes: it
+# names that stack, exits non-zero, never says FIDO2 is completely removed,
+# and --active still finds the line, so the two agree.
+for how in include substack; do
+  rm -rf "$authdir"
+  mkdir -p "$authdir"
+  printf 'tester:credential-handle,public-key,es256,+presence\n' >"$authdir/fido2"
+  printf 'auth sufficient pam_u2f.so cue\n' >"$pamd/shared"
+  printf 'auth %s shared\n' "$how" >"$pamd/sudo"
+  rm -f "$pamd/polkit-1"
+  invoke_active || fail "--active finds the FIDO2 line sudo ${how}s"
+  : >"$calls"
+  rc=0
+  TEST_AUTHDIR="$authdir" TEST_LOCK_PAM="$lock_pam" TEST_PAMD="$pamd" TEST_LOG="$calls" \
+    OMARCHY_PATH="$omarchy_tree" XDG_RUNTIME_DIR="$test_tmp" PATH="$stub_bin:$ROOT/bin:$PATH" \
+    bash "$remove_copy" --disable </dev/null >"$test_tmp/shared.out" 2>&1 || rc=$?
+  (( rc != 0 )) || fail "--disable fails while sudo ${how}s a stack with a FIDO2 line" "$(cat "$test_tmp/shared.out")"
+  ! grep -q 'completely removed' "$test_tmp/shared.out" || fail "--disable never says FIDO2 is completely removed while an included FIDO2 line stays ($how)" "$(cat "$test_tmp/shared.out")"
+  grep -q "$pamd/shared" "$test_tmp/shared.out" || fail "--disable names the included stack whose FIDO2 line stays ($how)" "$(cat "$test_tmp/shared.out")"
+  [[ $(cat "$pamd/shared") == 'auth sufficient pam_u2f.so cue' && $(cat "$pamd/sudo") == "auth $how shared" ]] || fail "--disable edits neither sudo nor the stack it ${how}s" "$(cat "$pamd/sudo") / $(cat "$pamd/shared")"
+  [[ -f $authdir/fido2 ]] && ! grep -q 'omarchy-pkg-drop\|rm' "$calls" || fail "--disable changes nothing else either ($how)" "$(cat "$calls")"
+  invoke_active || fail "--active still finds the included FIDO2 line after the refused --disable ($how)"
+done
+rm -f "$pamd/shared"
+printf 'auth include system-auth\n' >"$pamd/sudo"
+pass "--disable refuses, naming the stack, while sudo includes a stack with a FIDO2 line, so --active and --disable agree"

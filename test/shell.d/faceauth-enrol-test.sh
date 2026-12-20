@@ -54,3 +54,58 @@ assert(/onTriggered: root\.close\(\)/.test(qml), 'the timer closes it')
 assert(/else if \(root\.streamed\) \{[\s\S]*?if \(!doneTimer\.running\) root\.close\(\)/.test(qml), 'the stream closing closes the window unless a final tick already started the timer')
 assert(/root\.streamed = false\n\s*watch\.connected = false\n\s*watch\.connected = true/.test(qml), 'reopening resets the stream flag before the socket is re-armed')
 JS
+
+# Regression (round 8, K-5 and 8-X-17), run offscreen on Enrol.qml's own
+# logic (faceauth-enrol/make-fixture.py), against a scratch socket and a
+# scratch CLI, never the daemon's. A daemon that summoned the window and
+# went away before the stream came up leaves nothing to close it, so the
+# window closes itself when the connection fails, and Cancel and Escape
+# close it when the stream is not up or the cancel fails. A cancel the
+# daemon takes still leaves the closing to the daemon, a done tick still
+# closes it after its message, and the daemon closing the stream still
+# closes it; a done tick's timer never closes the next enrollment.
+if ! command -v quickshell >/dev/null 2>&1; then
+  skip "quickshell not installed; skipping the enrollment window's lifecycle"
+  exit 0
+fi
+enrol_tmp=$(mktemp -d)
+enrol_pid=""
+enrol_cleanup() {
+  [[ -n $enrol_pid ]] && kill "$enrol_pid" 2>/dev/null && wait "$enrol_pid" 2>/dev/null
+  rm -rf "$enrol_tmp"
+  return 0
+}
+trap enrol_cleanup EXIT
+mkdir -p "$enrol_tmp/home" "$enrol_tmp/rt"
+chmod 700 "$enrol_tmp/rt"
+enrol_cli="$enrol_tmp/faceauth"
+printf '#!/bin/bash\nprintf "%%s\\n" "$*" >>"%s/cli.log"\n[[ " $* " == *" --user accepts "* ]]\n' "$enrol_tmp" >"$enrol_cli"
+chmod +x "$enrol_cli"
+for mode in nodaemon daemon; do
+  cfg="$enrol_tmp/$mode"
+  mkdir -p "$cfg"
+  rm -f "$enrol_tmp/sock"
+  python3 "$SHELL_TEST_DIR/faceauth-enrol/make-fixture.py" "$ROOT/shell/plugins/faceauth-enrol/Enrol.qml" \
+    "$cfg/shell.qml" "$enrol_tmp/sock" "$enrol_cli" "$mode" "$SHELL_TEST_DIR/faceauth-enrol/scenario.qml.in" ||
+    fail "the enrollment fixture builds from Enrol.qml ($mode)"
+  log="$enrol_tmp/$mode.log"
+  env -u WAYLAND_DISPLAY -u DISPLAY -u HYPRLAND_INSTANCE_SIGNATURE -u QT_QPA_PLATFORMTHEME \
+    HOME="$enrol_tmp/home" XDG_RUNTIME_DIR="$enrol_tmp/rt" XDG_CONFIG_HOME="$enrol_tmp/home/.config" \
+    XDG_CACHE_HOME="$enrol_tmp/home/.cache" XDG_STATE_HOME="$enrol_tmp/home/.local/state" \
+    DBUS_SESSION_BUS_ADDRESS="unix:path=$enrol_tmp/no-bus" QT_QPA_PLATFORM=offscreen \
+    quickshell -p "$cfg" --no-color >"$log" 2>&1 &
+  enrol_pid=$!
+  for _ in $(seq 1 300); do
+    grep -q 'ENROLTEST DONE' "$log" && break
+    kill -0 "$enrol_pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  kill "$enrol_pid" 2>/dev/null || true
+  wait "$enrol_pid" 2>/dev/null || true
+  enrol_pid=""
+  results=$(grep -o 'ENROLTEST .*' "$log" || true)
+  printf '%s\n' "$results" | sed "s/^/# $mode: /"
+  grep -q 'ENROLTEST DONE' <<<"$results" && ! grep -q 'ENROLTEST FAIL' <<<"$results" ||
+    fail "the enrollment window closes when the daemon is not there, and keeps the daemon's own closing otherwise ($mode)" "$(sed -n '1,80p' "$log")"
+done
+pass "the enrollment window closes itself when the daemon's stream never comes up or a cancel fails, and an old done tick never closes the next one"

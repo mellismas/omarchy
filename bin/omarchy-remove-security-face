@@ -62,6 +62,19 @@ remove_created_polkit_locked() {
 
 echo -e "\e[32mRemoving face authentication.\n\e[0m"
 
+# Removal changes sudo's and polkit's own stacks, never one they include,
+# and the shared edits refuse a stack whose includes hold a pam_faceauth or
+# pam_u2f line or cannot be read (install/helpers/pam-stack.sh). Both are
+# checked before anything changes, so removal never stops between them.
+for pam_file in /etc/pam.d/sudo /etc/pam.d/polkit-1; do
+  if pam_problem=$(pam_stack_included_problem "$pam_file"); then
+    echo -e "\e[31mFace authentication was not removed: ${pam_file##*/} includes a stack removal does not change.\e[0m" >&2
+    printf '  %s\n' "$pam_problem" >&2
+    echo "Take the line out of that stack by hand (it serves every service that includes it), or make it readable; then run this again." >&2
+    exit 1
+  fi
+done
+
 # PAM first, always, whatever else is chosen: dropping the module while the
 # stacks reference it would leave them unable to authenticate. The lock
 # screen's key lane goes first of all: it is the daemon's own line, and

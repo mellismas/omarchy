@@ -86,6 +86,9 @@ FaceAuthOverlay {
     root.user = String(payload.user || Quickshell.env("USER") || "")
     root.step = String(payload.start || "welcome")
     root.message = Commons.I18n.t("faceEnroll.welcome")
+    // A done or failed tick from the last session must not close this one.
+    doneTimer.stop()
+    connectTimer.restart()
     root.opened = true
     root.streamed = false
     watch.connected = false
@@ -95,15 +98,46 @@ FaceAuthOverlay {
   function close() {
     root.opened = false
     root.streamed = false
+    doneTimer.stop()
+    connectTimer.stop()
     watch.connected = false
   }
 
   function control(word) {
+    controlProc.word = word
     controlProc.command = ["/usr/bin/faceauth", "enrol-control", word, "--user", root.user]
     controlProc.running = true
   }
 
-  Process { id: controlProc }
+  // Cancel and Escape. With the stream up, the daemon ends the session and
+  // closes the stream, which closes the window. With it not up (the daemon
+  // went away before the socket connected), nothing would, so the window
+  // closes itself; the cancel still goes, for a daemon that is there.
+  function cancel() {
+    root.control("cancel")
+    if (!root.streamed) root.close()
+  }
+
+  Process {
+    id: controlProc
+    property string word: ""
+    // A cancel the daemon did not take (it is gone) leaves nothing to close
+    // the window but the window.
+    onExited: function(exitCode) {
+      if (exitCode !== 0 && controlProc.word === "cancel" && root.opened) root.close()
+    }
+  }
+
+  // The stream comes up at once from a daemon that is there. One that
+  // summoned the window and went away before the socket connected never
+  // opens it, so it never closes it either: the window closes itself when
+  // the connection fails, or has not come up in this time.
+  Timer {
+    id: connectTimer
+    interval: 5000
+    repeat: false
+    onTriggered: if (root.opened && !root.streamed) root.close()
+  }
 
   // The stream. One request line up, then a line per frame down until the
   // session ends and the daemon closes it.
@@ -112,6 +146,7 @@ FaceAuthOverlay {
     path: "/run/faceauth/sock"
     onConnectionStateChanged: {
       if (connected) {
+        connectTimer.stop()
         root.streamed = true
         write(JSON.stringify({ user: root.user, enrol_watch: true }) + "\n")
         flush()
@@ -122,6 +157,9 @@ FaceAuthOverlay {
         root.streamed = false
         if (!doneTimer.running) root.close()
       }
+    }
+    onError: function(error) {
+      if (root.opened && !root.streamed) root.close()
     }
     parser: SplitParser {
       onRead: line => {
@@ -207,7 +245,7 @@ FaceAuthOverlay {
         anchors.fill: parent
         focus: true
         Keys.onPressed: function(event) {
-          if (event.key === Qt.Key_Escape) { root.control("cancel"); event.accepted = true }
+          if (event.key === Qt.Key_Escape) { root.cancel(); event.accepted = true }
           else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) { root.control("continue"); event.accepted = true }
         }
       }
@@ -359,7 +397,7 @@ FaceAuthOverlay {
             foreground: Commons.Color.polkit.textError
             accent: Commons.Color.polkit.textError
             fontFamily: root.fontFamily
-            onClicked: root.control("cancel")
+            onClicked: root.cancel()
           }
 
           Button {

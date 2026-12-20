@@ -702,22 +702,26 @@ ShellRoot {
           ? shell.pluginShellForBarEntry(cacheKey + ":" + ownerId, moduleName) : null
       },
       _summon: function(requestedId, payloadJson) {
+        if (shell.facadeNamesAuthWindow(requestedId)) return false
         if (!shell.pluginOwnsTarget(key, requestedId)
             && !shell.barPluginMayControl(currentManifest(), requestedId)
             && !shell.pluginCloneMaySummon(currentManifest(), requestedId)) return false
         return shell.summon(shell.pluginRegistry.resolveEnabledId(requestedId), payloadJson)
       },
       _hide: function(requestedId) {
+        if (shell.facadeNamesAuthWindow(requestedId)) return false
         if (!shell.pluginOwnsTarget(key, requestedId)
             && !shell.barPluginMayControl(currentManifest(), requestedId)) return false
         return shell.hide(shell.pluginRegistry.resolveEnabledId(requestedId))
       },
       _toggle: function(requestedId, payloadJson) {
+        if (shell.facadeNamesAuthWindow(requestedId)) return false
         if (!shell.pluginOwnsTarget(key, requestedId)
             && !shell.barPluginMayControl(currentManifest(), requestedId)) return false
         return shell.toggle(shell.pluginRegistry.resolveEnabledId(requestedId), payloadJson)
       },
       _isOpen: function(requestedId) {
+        if (shell.facadeNamesAuthWindow(requestedId)) return false
         if (!shell.pluginOwnsTarget(key, requestedId)
             && !shell.barPluginMayControl(currentManifest(), requestedId)) return false
         return shell.isPluginOpen(shell.pluginRegistry.resolveEnabledId(requestedId))
@@ -764,10 +768,24 @@ ShellRoot {
     return shell.scopedPluginShellForId(pluginId)
   }
 
+  // Whether a plugin facade's call names a face window, by the id asked for
+  // or the one it resolves to. No facade (scoped, hosted or a bar entry's)
+  // summons, hides, toggles or reads one: the face windows answer the
+  // shell's own IPC (the daemon's `omarchy-shell -s shell summon`) and
+  // nothing a plugin is handed.
+  function facadeNamesAuthWindow(requestedId) {
+    var id = String(requestedId || "")
+    return shell.isAuthWindow(id)
+      || shell.isAuthWindow(shell.pluginRegistry ? shell.pluginRegistry.resolveEnabledId(id) : "")
+  }
+
   function pluginShellForBarEntry(ownerId, moduleName) {
     var owner = String(ownerId || "")
     var target = String(moduleName || "")
     if (!owner || !target) return null
+    // A face window is never a bar entry a plugin speaks for, whatever the
+    // bar layout says.
+    if (shell.facadeNamesAuthWindow(target)) return null
     if (!shell.barEntryConfigured(target)) return null
     var cacheKey = owner + "::" + target
     if (_pluginBarEntryShellApis[cacheKey]) return _pluginBarEntryShellApis[cacheKey]
@@ -786,19 +804,23 @@ ShellRoot {
       pluginId: target,
       barConfig: shell.publicBarConfig(),
       _summon: function(requestedId, payloadJson) {
+        if (shell.facadeNamesAuthWindow(requestedId) || shell.facadeNamesAuthWindow(target)) return false
         if (!owns(requestedId)
             && !shell.pluginCloneMaySummon(currentManifest(), requestedId)) return false
         return shell.summon(shell.pluginRegistry.resolveEnabledId(requestedId), payloadJson)
       },
       _hide: function(requestedId) {
+        if (shell.facadeNamesAuthWindow(requestedId) || shell.facadeNamesAuthWindow(target)) return false
         return owns(requestedId)
           ? shell.hide(shell.pluginRegistry.resolveEnabledId(target)) : false
       },
       _toggle: function(requestedId, payloadJson) {
+        if (shell.facadeNamesAuthWindow(requestedId) || shell.facadeNamesAuthWindow(target)) return false
         return owns(requestedId)
           ? shell.toggle(shell.pluginRegistry.resolveEnabledId(target), payloadJson) : false
       },
       _isOpen: function(requestedId) {
+        if (shell.facadeNamesAuthWindow(requestedId) || shell.facadeNamesAuthWindow(target)) return false
         return owns(requestedId)
           ? shell.isPluginOpen(shell.pluginRegistry.resolveEnabledId(target)) : false
       },
@@ -1499,6 +1521,9 @@ ShellRoot {
   }
 
   function toggle(pluginId, payloadJson) {
+    // A face window opens on the daemon's summon and closes on its hide;
+    // nothing toggles one (a shortcut, a panel key, a plugin).
+    if (shell.facadeNamesAuthWindow(pluginId)) return false
     var id = shell.pluginRegistry.resolveEnabledId(pluginId)
     return isPluginOpen(id) ? hide(id) : summon(id, payloadJson)
   }

@@ -610,3 +610,50 @@ assert(!polkit.faceConsentConfiguredFromPamConfig('auth required pam_exec.so qui
 assert(!polkit.fingerprintConfiguredFromPamConfig('auth required pam_exec.so quiet \\\npam_fprintd.so\n'), 'a fingerprint module joined into a pam_exec line is only its argument')
 JS
 pass "the agent reads only auth lines, joins continued lines and drops carriage returns"
+
+# Regression (round 8, SX-11): the agent reads polkit-1 as Linux-PAM runs
+# it: the stacks its auth lines include or substack (a bare name in the
+# config directory, an absolute path as given) are read too, so a consent
+# or fingerprint line in one counts. What it cannot read (a missing stack,
+# a loop, a NUL byte, a line libpam reads differently) adds nothing, so a
+# module only there counts as not configured: the password card shows and
+# no cookie goes to the face daemon on a guess. A line it can read still
+# counts beside one it cannot.
+run_node_test <<'JS'
+const polkit = requireFromRoot('shell/plugins/polkit/PolkitModel.js')
+const consent = 'auth [success=done auth_err=die default=ignore] pam_faceauth.so socket=/run/faceauth/sock consent'
+const files = {
+  '/etc/pam.d/child': consent + '\n',
+  '/etc/pam.d/fp': 'auth sufficient pam_fprintd.so\n',
+  '/etc/pam.d/nested': 'auth include child\n',
+  '/etc/pam.d/system-auth': 'auth [success=1 default=bad] pam_unix.so try_first_pass\nauth required pam_deny.so\n',
+  '/etc/pam.d/loop': 'auth include loop\n',
+  '/etc/pam.d/nul': consent + '\u0000x\n',
+  '/etc/pam.d/odd': '[auth] sufficient pam_faceauth.so socket=/run/faceauth/sock consent\n',
+  '/srv/pam/abs': consent + '\n'
+}
+const reads = []
+const read = p => { reads.push(p); return Object.prototype.hasOwnProperty.call(files, p) ? files[p] : null }
+const face = text => polkit.faceConsentConfiguredFromPamConfig(text, read, '/etc/pam.d')
+const fingerprint = text => polkit.fingerprintConfiguredFromPamConfig(text, read, '/etc/pam.d')
+assert(face('auth include child\nauth include system-auth\n'), 'a consent line in an included stack is the face window')
+assert(face('auth substack child\n'), 'a consent line in a substack is the face window')
+assert(face('AUTH Include nested\n'), 'an include is followed through another, whatever its case')
+assert(face('auth include /srv/pam/abs\n'), 'an include by absolute path is followed as given')
+assert(fingerprint('auth include fp\nauth include system-auth\n'), 'a fingerprint line in an included stack is fingerprint')
+assert(!face('auth include system-auth\n') && !fingerprint('auth include system-auth\n'), 'Arch\'s system-auth holds neither')
+assert(!face('account include child\n'), 'a non-auth include is not part of the auth stack')
+assert(!face('auth include missing\n'), 'a stack it cannot read adds nothing')
+assert(face(consent + '\nauth include missing\n'), 'a consent line it can read counts beside a stack it cannot')
+assert(!face('auth include loop\n'), 'an include loop ends')
+assert(!face('auth include nul\n'), 'a stack with a NUL byte adds nothing')
+assert(!face('auth include odd\n') && !face('auth [include] child\n'), 'a line libpam reads differently adds nothing')
+assert(polkit.faceConsentConfiguredFromPamConfig(consent + '\n') && !polkit.faceConsentConfiguredFromPamConfig('auth include child\n'), 'without a reader, only the stack\'s own lines count, as before')
+const agent = require('fs').readFileSync(path.join(root, 'shell/plugins/polkit/PolkitAgent.qml'), 'utf8')
+assert(/fingerprintConfigured = PolkitModel\.fingerprintConfiguredFromPamConfig\(raw, root\.readPamStack, "\/etc\/pam\.d"\)/.test(agent)
+  && /faceConfigured = PolkitModel\.faceConsentConfiguredFromPamConfig\(raw, root\.readPamStack, "\/etc\/pam\.d"\)/.test(agent),
+  'the agent hands the model a reader for the stacks polkit-1 includes')
+assert(/id: pamIncludeReader\s+blockAllReads: true/.test(agent) && /return pamIncludeReader\.loaded \? text : null/.test(agent),
+  'the reader reads at once and answers null for a stack it cannot read')
+JS
+pass "the agent follows polkit-1's auth includes and substacks, and counts nothing it cannot read"

@@ -43,23 +43,90 @@ function pamModuleIs(field, module) {
   return name === module || name.slice(-(module.length + 1)) === "/" + module
 }
 
-function fingerprintConfiguredFromPamConfig(raw) {
+// Whether libpam would read LINE differently from pamAuthWords: a type with
+// a bracket in it, or an auth line with a bracket outside its control field
+// or a bracketed control with no key=value action (libpam takes a field's
+// brackets off, so `[auth]`, `[include]` and `[pam_faceauth.so]` all run).
+function pamLineOdd(line) {
+  var text = String(line || "").replace(/^\s+/, "")
+  if (text === "") return false
+  var type = text.split(/\s+/)[0]
+  if (/[\[\]]/.test(type)) return true
+  if (type.replace(/^-/, "").toLowerCase() !== "auth") return false
+  var rest = text.slice(type.length).replace(/^\s+/, "")
+  if (rest.charAt(0) === "[") {
+    var close = rest.indexOf("]")
+    if (close === -1 || rest.slice(1, close).indexOf("=") === -1) return true
+    rest = rest.slice(close + 1)
+  } else {
+    var control = rest.split(/\s+/)[0]
+    if (control.indexOf("]") !== -1) return true
+    rest = rest.slice(control.length)
+  }
+  return /[\[\]]/.test(rest)
+}
+
+var PAM_INCLUDE_DEPTH = 16
+
+// The lines of the stack RAW as Linux-PAM runs it: an auth line whose
+// control is `include` or `substack` (any case) runs the stack it names, an
+// absolute path as given and a bare name in CONFDIR, read the same way, 16
+// stacks deep at most. READFILE(path) gives a stack's text, or null when it
+// cannot be read. What it cannot read as libpam does adds no line: a stack
+// it cannot read or name, an include loop, the depth cap, a stack with a NUL
+// byte (libpam reads a line only up to it), or a line libpam reads
+// differently (pamLineOdd). So a module there counts as not configured
+// unless the stack names it where it can read: the agent's own password card
+// shows, and no cookie goes to the face daemon on a guess.
+function pamStackLines(raw, readFile, confDir) {
+  var out = []
+  var dir = String(confDir || "/etc/pam.d")
+  function walk(text, depth, seen) {
+    if (depth > PAM_INCLUDE_DEPTH) return
+    if (String(text).indexOf("\u0000") !== -1) return
+    var lines = pamLines(text)
+    for (var i = 0; i < lines.length; i++) {
+      if (pamLineOdd(lines[i])) continue
+      var words = lines[i].replace(/^\s+/, "").split(/\s+/)
+      var type = String(words[0] || "").replace(/^-/, "").toLowerCase()
+      var control = String(words[1] || "").toLowerCase()
+      if (type === "auth" && (control === "include" || control === "substack")) {
+        if (!words[2]) continue
+        var target = words[2].charAt(0) === "/" ? words[2] : dir + "/" + words[2]
+        if (seen.indexOf(target) !== -1) continue
+        var child = readFile(target)
+        if (child !== null && child !== undefined) walk(child, depth + 1, seen.concat([target]))
+        continue
+      }
+      out.push(lines[i])
+    }
+  }
+  walk(String(raw || ""), 0, [])
+  return out
+}
+
+// The stack's lines: with READFILE, as Linux-PAM runs it; without, RAW's own.
+function pamConfigLines(raw, readFile, confDir) {
+  return typeof readFile === "function" ? pamStackLines(raw, readFile, confDir) : pamLines(raw)
+}
+
+function fingerprintConfiguredFromPamConfig(raw, readFile, confDir) {
   // Fingerprint is available whenever pam_fprintd appears anywhere in the auth
   // stack — it need not be the first module. A clamshell gate (pam_exec) may
   // legitimately precede it to skip fingerprint while the lid is closed.
-  var lines = pamLines(raw)
+  var lines = pamConfigLines(raw, readFile, confDir)
   for (var i = 0; i < lines.length; i++) {
     if (pamModuleIs(pamAuthWords(lines[i])[0], "pam_fprintd.so")) return true
   }
   return false
 }
 
-function faceConsentConfiguredFromPamConfig(raw) {
+function faceConsentConfiguredFromPamConfig(raw, readFile, confDir) {
   // With pam_faceauth in consent mode, the face daemon opens its own consent
   // window (omarchy.faceauth) as soon as polkit starts the PAM conversation.
   // The agent dialog would sit on top of it with exclusive keyboard focus, so
   // it stays hidden until PAM actually asks for a password.
-  var lines = pamLines(raw)
+  var lines = pamConfigLines(raw, readFile, confDir)
   for (var i = 0; i < lines.length; i++) {
     var words = pamAuthWords(lines[i])
     if (pamModuleIs(words[0], "pam_faceauth.so") && words.indexOf("consent", 1) !== -1) return true

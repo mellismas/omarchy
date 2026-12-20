@@ -126,9 +126,18 @@ Item {
     }
   }
 
+  // The stack as Linux-PAM runs it: the stacks polkit-1's auth lines include
+  // or substack are read too, so a consent or fingerprint line in one counts
+  // (PolkitModel.pamStackLines). One that cannot be read counts as neither.
+  function readPamStack(path) {
+    pamIncludeReader.path = path
+    var text = pamIncludeReader.text()
+    return pamIncludeReader.loaded ? text : null
+  }
+
   function loadPamConfig(raw) {
-    fingerprintConfigured = PolkitModel.fingerprintConfiguredFromPamConfig(raw)
-    faceConfigured = PolkitModel.faceConsentConfiguredFromPamConfig(raw)
+    fingerprintConfigured = PolkitModel.fingerprintConfiguredFromPamConfig(raw, root.readPamStack, "/etc/pam.d")
+    faceConfigured = PolkitModel.faceConsentConfiguredFromPamConfig(raw, root.readPamStack, "/etc/pam.d")
   }
 
   function refreshLidState() {
@@ -416,6 +425,13 @@ Item {
     onLoaded: root.loadPamConfig(text())
     onLoadFailed: { root.fingerprintConfigured = false; root.faceConfigured = false }
     onFileChanged: reload()
+  }
+
+  // Reads the stacks polkit-1 includes, at once, one at a time.
+  FileView {
+    id: pamIncludeReader
+    blockAllReads: true
+    printErrors: false
   }
 
   Process {

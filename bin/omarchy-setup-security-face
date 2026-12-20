@@ -206,6 +206,26 @@ ask_obscured_face_lock() {
   fi
 }
 
+# The bar's walk-away widget shows whether the watch is on for this user
+# (with a face enrolled) and its mode, as the daemon answers it, and reads
+# them again only every five minutes. `presence on` and `off` restart the
+# service, and so do the away time and obscured face lock saves while the
+# watch is on, which puts the mode back to the config's; enrollment can turn
+# the watch on for the user. After each, the widget is told to read again,
+# as Super+Ctrl+Shift+L does. The restart returns before the new daemon
+# listens (its unit is Type=simple and it loads its models first), and a
+# read nobody answers hides the widget, so this first waits, up to ten
+# seconds, for the daemon to answer a read of its own. Best-effort: a shell
+# that is not running fails nothing.
+refresh_walk_away_widget() {
+  local tries=0
+  until faceauth presence mode >/dev/null 2>&1; do
+    (( ++tries < 20 )) || break
+    sleep 0.5
+  done
+  omarchy-shell -q omarchy.faceauth.presence refresh
+}
+
 # The closing note: where the walk-away controls this setup put in place
 # live.
 closing_note() {
@@ -222,8 +242,19 @@ closing_note() {
 # control, a second key line) stops setup here, before anything is
 # installed or changed, with status 2 (install/helpers/pam-stack.sh). Run
 # again right before the stacks are written, since enrollment takes a while.
+# Every stack either file includes is checked for both before either is
+# changed: one it cannot read, or one with a pam_faceauth or pam_u2f line of
+# its own, which no edit here would see or change, stops setup the same way.
 check_key_lines() {
   local file problems
+  for file in /etc/pam.d/sudo /etc/pam.d/polkit-1; do
+    if problems=$(pam_stack_included_problem "$file"); then
+      echo -e "\e[31m${file##*/}, or a stack it includes, cannot be changed by this setup:\e[0m" >&2
+      printf '  %s\n' "$problems" >&2
+      echo "Make each stack $file includes a readable regular file, and keep pam_faceauth and pam_u2f lines out of them (setup writes those in $file itself); then run this setup again." >&2
+      exit 2
+    fi
+  done
   for file in /etc/pam.d/sudo /etc/pam.d/polkit-1; do
     [[ -f $file ]] || continue
     if problems=$(pam_stack_key_problem "$file"); then
@@ -347,6 +378,7 @@ setup_face() {
       # like the plugin migrations: a shell that cannot be asked right now
       # does not fail setup, and the widget can be put on the bar later.
       omarchy-bar put omarchy.faceauth.presence --before omarchy.power 2>/dev/null || true
+      refresh_walk_away_widget
       echo -e "\e[32m\nFace authentication is set up.\e[0m"
       echo "Lock screen: look at the camera. sudo and polkit: nod twice at the window, or type your password there."
       echo "A head shake refuses: sudo then asks for your password in the terminal, and polkit cancels the request."
@@ -432,35 +464,35 @@ case ${1:-} in
   --walk-away)
     (( $# == 2 )) || usage
     case $2 in
-      on|off) sudo faceauth presence "$2" --user "$target_user" ;;
+      on|off) sudo faceauth presence "$2" --user "$target_user" && refresh_walk_away_widget ;;
       *) usage ;;
     esac
     ;;
   --away-time)
     (( $# == 2 )) || usage
     case $2 in
-      never|20|30|60) sudo faceauth presence away-time --default "$2" ;;
+      never|20|30|60) sudo faceauth presence away-time --default "$2" && refresh_walk_away_widget ;;
       *) usage ;;
     esac
     ;;
   --secure-away-time)
     (( $# == 2 )) || usage
     case $2 in
-      20|30|60) sudo faceauth presence away-time --secure "$2" ;;
+      20|30|60) sudo faceauth presence away-time --secure "$2" && refresh_walk_away_widget ;;
       *) usage ;;
     esac
     ;;
   --obscured-face-lock)
     (( $# == 2 )) || usage
     case $2 in
-      never|240|120|60|30|10|5|2|1) sudo faceauth presence obscured-lock --default "$2" ;;
+      never|240|120|60|30|10|5|2|1) sudo faceauth presence obscured-lock --default "$2" && refresh_walk_away_widget ;;
       *) usage ;;
     esac
     ;;
   --secure-obscured-face-lock)
     (( $# == 2 )) || usage
     case $2 in
-      10|5|2|1) sudo faceauth presence obscured-lock --secure "$2" ;;
+      10|5|2|1) sudo faceauth presence obscured-lock --secure "$2" && refresh_walk_away_widget ;;
       *) usage ;;
     esac
     ;;
