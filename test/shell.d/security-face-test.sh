@@ -2842,3 +2842,90 @@ keep_pam=1 run_script "$remove" present ok match || fail "face removal keeps a r
 ) || fail "both services still resolve"
 pass "face removal strips a matching polkit override that sudo still includes"
 # r13-face-end
+
+# r14-face-start
+(
+  source "$omarchy_tree/install/helpers/pam-stack.sh"
+  lane="$pamd/omarchy-lock-fido2"
+  marker="$backups/polkit-1.created-by-faceauth"
+  for variant in sudo fallback created modified; do
+    printf 'auth include system-auth\n' >"$pamd/sudo"
+    printf 'auth include system-auth\n' >"$pamd/polkit-1"
+    case $variant in
+      sudo|fallback)
+        service="$pamd/sudo"
+        printf '%s\n' "$r11_face_sudo" >"$lane"
+        if [[ $variant == fallback ]]; then printf '%s\n' "$fb" >>"$lane"; fi
+        printf 'auth include system-auth\n' >>"$lane"
+        ;;
+      created|modified)
+        service="$pamd/polkit-1"
+        mkdir -p "$backups"
+        printf '%s\n' "$polkit_expected" >"$marker"
+        cp "$marker" "$lane"
+        if [[ $variant == modified ]]; then printf 'auth required pam_unix.so\n' >>"$lane"; fi
+        ;;
+    esac
+    ln -sf omarchy-lock-fido2 "$service"
+    keep_pam=1 run_script "$remove" present ok match || fail "face removal handles a linked service ($variant)" "$(cat "$out")"
+    [[ ! -e $lane && ! -L $lane && ! -e $marker ]] || fail "the key lane and marker are gone ($variant)"
+    if [[ $variant == created ]]; then
+      [[ ! -e $service && ! -L $service ]] || fail "the matching polkit override is removed with its link"
+      continue
+    fi
+    [[ -f $service && ! -L $service ]] || fail "the service is a regular file after key lane removal ($variant)"
+    ! grep -q pam_faceauth "$service" || fail "the service loses its face lines ($variant)"
+    if [[ $variant == fallback ]]; then
+      grep -Fq pam_u2f.so "$service" || fail "sudo keeps its security key through pam_u2f"
+    fi
+    pam_stack_check "$service" || fail "the service still resolves ($variant)"
+  done
+)
+pass "face removal updates linked services before removing the lock screen's key lane"
+
+(
+  source <(sed -n '/^strip_face_line() {$/,/^}$/p' "$remove")
+  f="$test_tmp/missing-service"
+  strip_face_line "$f" || fail "an absent service needs no change"
+  ln -s missing-target "$f"
+  rc=0
+  strip_face_line "$f" 2>"$test_tmp/strip.err" || rc=$?
+  (( rc == 1 )) && [[ -L $f && ! -f $f ]] && grep -q 'missing-service is not a regular file' "$test_tmp/strip.err" ||
+    fail "a dangling service link stops removal with a diagnostic" "rc=$rc $(cat "$test_tmp/strip.err")"
+)
+pass "face removal distinguishes an absent service from a dangling link"
+
+combined='auth sufficient pam_faceauth.so socket=/run/faceauth/sock key-fallback key-unlock'
+(
+  source "$omarchy_tree/install/helpers/pam-stack.sh"
+  plain='auth required pam_unix.so'
+  printf '%s\n%s\n' "$combined" "$plain" >"$pamd/sudo"
+  printf '%s\n' "$plain" >"$pamd/polkit-1"
+  for mode in face fido2 unface unfido2; do
+    rc=0
+    reason=$(pam_stack_render "$pamd/sudo" "$mode" "$r11_face_sudo" 2>&1 >/dev/null) || rc=$?
+    (( rc == 3 )) && [[ $reason == *"lock-screen key-unlock"* ]] ||
+      fail "$mode treats both flags as lock-only" "rc=$rc $reason"
+  done
+  pam_stack_key_problem "$pamd/sudo" | grep -q 'lock-screen key-unlock' || fail "key policy gives key-unlock precedence"
+  if pam_stack_u2f_extras "$pamd/sudo" >/dev/null; then fail "a lock-only line supplies no key options"; fi
+  for mode in unfido2 unface; do
+    if pam_stack_landed "$mode" "" "$(<"$pamd/sudo")" "$plain" "$pamd/sudo"; then
+      fail "$mode cannot silently drop the lock-only line"
+    fi
+  done
+  for mode in unfido2 fido2; do
+    reason=$(pam_stack_pair_problem "$pamd/sudo" "$mode" "" "$pamd/polkit-1" "$mode" "" "") &&
+      [[ $reason == *key-unlock* ]] || fail "pair preflight refuses both flags ($mode)" "$reason"
+  done
+  lane="$pamd/omarchy-lock-fido2"
+  if reason=$(pam_stack_new_problem "$lane" "$pam_stack_key_lane_stack"); then fail "the lock stack accepts key-unlock" "$reason"; fi
+  printf '%s\n' "$pam_stack_key_lane_stack" >"$lane"
+  pam_stack_check "$lane" || fail "the installed lock stack accepts key-unlock"
+)
+printf '%s\nauth include system-auth\n' "$combined" >"$pamd/sudo"
+printf 'auth include system-auth\n' >"$pamd/polkit-1"
+r13_face_refused "$setup" 2 "both key flags in sudo" "lock-screen key-unlock"
+r13_face_refused "$remove" 1 "both key flags in sudo" "lock-screen key-unlock"
+pass "key-fallback cannot turn a lock-only line into a service key line"
+# r14-face-end

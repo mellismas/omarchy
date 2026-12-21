@@ -38,7 +38,11 @@ created_marker=$marker_dir/polkit-1.created-by-faceauth
 # under the machine-wide lock.
 strip_face_line() {
   local file="$1" status=0
-  [[ -f $file ]] || return 0
+  [[ -e $file || -L $file ]] || return 0
+  if [[ ! -f $file ]]; then
+    echo -e "\e[31m${file##*/} is not a regular file and was left as it was.\e[0m" >&2
+    return 1
+  fi
   pam_stack_needed "$file" unface "" || return 0
   if pam_stack_has_line "$file" pam_faceauth key-fallback; then
     echo "Removing face authentication from ${file##*/}; the security key goes back to its own FIDO2 line..."
@@ -112,13 +116,10 @@ if pam_problem=$(pam_stack_pair_problem "$pam_dir/sudo" unface "" "$pam_dir/polk
 fi
 
 # PAM first, always, whatever else is chosen: dropping the module while the
-# stacks reference it would leave them unable to authenticate. The lock
-# screen's key lane goes first of all: it is the daemon's own line, and
-# FIDO2 setup writes it only while face is set up.
-if [[ -e /etc/pam.d/omarchy-lock-fido2 || -L /etc/pam.d/omarchy-lock-fido2 ]]; then
-  echo "Removing the lock screen's security key lane, which runs through face authentication..."
-  pam_stack_remove /etc/pam.d/omarchy-lock-fido2
-fi
+# stacks reference it would leave them unable to authenticate. Update sudo
+# and update or remove polkit-1 before removing either lock stack. If a
+# service links to a lock stack, the edit atomically replaces the link
+# with a regular file while its target is still there.
 strip_face_line /etc/pam.d/sudo
 # Setup created polkit's override and nothing has touched it since:
 # deleting it returns polkit to the vendor stack. The marker is the copy
@@ -143,6 +144,10 @@ if (( polkit_status == 1 )); then
 fi
 # The marker was the directory's only file.
 if sudo test -d "$marker_dir"; then sudo rmdir "$marker_dir" 2>/dev/null || true; fi
+if [[ -e /etc/pam.d/omarchy-lock-fido2 || -L /etc/pam.d/omarchy-lock-fido2 ]]; then
+  echo "Removing the lock screen's security key lane, which runs through face authentication..."
+  pam_stack_remove /etc/pam.d/omarchy-lock-fido2
+fi
 if [[ -e /etc/pam.d/omarchy-lock-face || -L /etc/pam.d/omarchy-lock-face ]]; then
   echo "Removing lock screen face authentication..."
   pam_stack_remove /etc/pam.d/omarchy-lock-face

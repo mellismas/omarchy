@@ -537,3 +537,20 @@ for service in sudo polkit-1 key-unlock; do
 done
 pass "--disable preserves a required key lane and refuses key-unlock in sudo"
 # r13-fido2-remove-end
+
+# r14-fido2-remove-start
+mkdir -p "$authdir"
+printf 'synthetic\n' >"$authdir/fido2"
+printf 'account required pam_unix.so\n' >"$lock_pam"
+printf 'auth sufficient pam_faceauth.so socket=/run/faceauth/sock key-fallback key-unlock\nauth include system-auth\n' >"$pamd/sudo"
+printf 'auth sufficient pam_u2f.so cue authfile=/etc/fido2/fido2\nauth include system-auth\n' >"$pamd/polkit-1"
+before_sudo=$(<"$pamd/sudo")
+before_polkit=$(<"$pamd/polkit-1")
+rc=0
+invoke_remove 2>"$test_tmp/r14.err" || rc=$?
+(( rc == 1 )) && grep -q key-unlock "$test_tmp/r14.err" ||
+  fail "--disable explains the lock-only line with both flags" "rc=$rc $(cat "$test_tmp/r14.err")"
+[[ ! -s $calls && -f $lock_pam && -f $authdir/fido2 && $(<"$pamd/sudo") == "$before_sudo" && $(<"$pamd/polkit-1") == "$before_polkit" ]] ||
+  fail "--disable leaves both stacks, the key lane and registration alone" "$(cat "$calls")"
+pass "--disable refuses key-unlock even beside key-fallback before making changes"
+# r14-fido2-remove-end

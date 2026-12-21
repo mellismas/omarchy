@@ -973,3 +973,20 @@ try {
 }
 JS
 pass "the agent refuses a . part anywhere in an include, as libpam fails one after a file, and still reads a leading //"
+
+# r14-polkit-start
+run_node_test <<'JS'
+const fs = require('fs')
+const vm = require('vm')
+// Read the private helpers as the shell does, without the CommonJS exports.
+const polkit = {}
+vm.runInNewContext(fs.readFileSync(path.join(root, 'shell/plugins/polkit/PolkitModel.js'), 'utf8'), polkit)
+for (const prefix of ['\u00a0', '\u2000', '\v']) {
+  const words = polkit.pamAuthWords('auth sufficient ' + prefix + 'pam_faceauth.so socket=/run/faceauth/sock consent')
+  assertEqual(words[0], prefix + 'pam_faceauth.so', 'the module retains character ' + prefix.charCodeAt(0))
+  assert(!polkit.pamModuleIs(words[0], 'pam_faceauth.so'), 'the prefixed name is a different module')
+}
+assertDeepEqual(polkit.pamAuthWords('auth\tsufficient  pam_faceauth.so socket=/run/faceauth/sock consent'),
+  ['pam_faceauth.so', 'socket=/run/faceauth/sock', 'consent'], 'spaces and tabs separate PAM fields')
+JS
+# r14-polkit-end

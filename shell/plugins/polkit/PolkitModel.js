@@ -16,7 +16,7 @@ function pamLines(raw) {
 // compared without case, the control one word or one bracketed field.
 function pamAuthWords(rawLine) {
   var line = String(rawLine || "")
-  var match = line.match(/^[ \t]*-?auth[ \t]+(?:\[[^\]]*\][ \t]+|[^ \t\[]+[ \t]+)(\S[\s\S]*)?$/i)
+  var match = line.match(/^[ \t]*-?auth[ \t]+(?:\[[^\]]*\][ \t]+|[^ \t\[]+[ \t]+)([^ \t][\s\S]*)?$/i)
   return match && match[1] ? match[1].split(/[ \t]+/).filter(function(word) { return word !== "" }) : []
 }
 

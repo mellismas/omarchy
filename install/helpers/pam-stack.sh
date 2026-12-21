@@ -140,8 +140,8 @@ function conted(n, line,   i) { for (i = 1; i <= n; i++) if (unread(line[i])) re
 function on(l, mod,   m, t, n, ty) { ty = act(l); sub(/^[ \t]+/, "", ty); sub(/[ \t].*/, "", ty); sub(/^-/, "", ty); if (tolower(ty) != "auth") return 0; m = module(l); t = "/" mod ".so"; n = length(m) - length(t); return m == mod ".so" || (n >= 0 && substr(m, n + 1) == t) }
 function wds(l, w,   a, n, k, m) { n = split(act(l), a, /[ \t]+/); m = 0; for (k = 1; k <= n; k++) if (a[k] != "") w[++m] = a[k]; return m }
 function has(l, word,   w, n, k) { n = wds(l, w); for (k = 1; k <= n; k++) if (w[k] == word) return 1; return 0 }
-function is_fb(l) { return on(l, "pam_faceauth") && has(l, "key-fallback") }
-function is_unlock(l) { return on(l, "pam_faceauth") && has(l, "key-unlock") && !has(l, "key-fallback") }
+function is_fb(l) { return on(l, "pam_faceauth") && has(l, "key-fallback") && !has(l, "key-unlock") }
+function is_unlock(l) { return on(l, "pam_faceauth") && has(l, "key-unlock") }
 function is_face(l) { return on(l, "pam_faceauth") && !has(l, "key-fallback") && !has(l, "key-unlock") }
 function opts(cue, pin, uv,   s) { s = (cue ? "cue" : ""); if (pin != "") s = s (s == "" ? "" : " ") "pinverification=" pin; if (uv != "") s = s (s == "" ? "" : " ") "userverification=" uv; return s }
 function words_opts(w, n, from, allow,   k, key, seen, cue, pin, uv) {

@@ -956,3 +956,14 @@ grep -q key-unlock "$test_tmp/r13.err" || fail "FIDO2 setup explains the lock-on
 reset_run
 pass "FIDO2 setup refuses to remove a required key lane and rejects key-unlock before keeping custom lines"
 # r13-fido2-end
+
+# r14-fido2-start
+reset_run
+printf 'auth sufficient pam_faceauth.so socket=/run/faceauth/sock key-fallback key-unlock\nauth include system-auth\n' >"$pamd/sudo"
+rc=0
+invoke_setup 2>"$test_tmp/r14.err" || rc=$?
+(( rc == 2 )) && ! grep -q '^omarchy-pkg-add' "$calls" && [[ ! -s $stages && ! -s $pamu_targets && ! -e $authfile ]] ||
+  fail "FIDO2 setup refuses both flags before installing or registering" "rc=$rc $(cat "$test_tmp/r14.err" "$calls")"
+grep -q key-unlock "$test_tmp/r14.err" || fail "FIDO2 setup explains the lock-only line with both flags" "$(cat "$test_tmp/r14.err")"
+pass "FIDO2 setup refuses key-unlock even beside key-fallback before installing or registering"
+# r14-fido2-end
