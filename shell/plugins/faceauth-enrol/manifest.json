@@ -6,13 +6,9 @@
   "author": "Omarchy",
   "description": "The enrollment walk-through: a dot to steer into targets while the face daemon records the looks it needs.",
   "omarchy": {
-    "capabilities": [
-      "authentication"
-    ]
+    "capabilities": ["authentication"]
   },
-  "kinds": [
-    "service"
-  ],
+  "kinds": ["service"],
   "keepLoaded": true,
   "entryPoints": {
     "service": "Enrol.qml"

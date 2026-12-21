@@ -16,7 +16,7 @@ function pamLines(raw) {
 // compared without case, the control one word or one bracketed field.
 function pamAuthWords(rawLine) {
   var line = String(rawLine || "")
-  var match = line.match(/^[ \t]*-?auth[ \t]+(?:\[[^\]]*\][ \t]+|[^ \t\[]+[ \t]+)([^ \t][\s\S]*)?$/i)
+  var match = line.match(/^[ \t]*-?auth[ \t]+(?:\[[^\]]*\][ \t]+|[^ \t[]+[ \t]+)([^ \t][\s\S]*)?$/i)
   return match && match[1] ? match[1].split(/[ \t]+/).filter(function(word) { return word !== "" }) : []
 }
 
@@ -87,7 +87,7 @@ function pamLineProblem(line) {
     include = control.toLowerCase() === "include" || control.toLowerCase() === "substack"
     rest = rest.slice(control.length)
   }
-  if (/[\[\]]/.test(rest)) return "a bracket outside the control field"
+  if (/[[\]]/.test(rest)) return "a bracket outside the control field"
   var module = rest.replace(/^[ \t]+/, "").split(/[ \t]/)[0]
   if (module === "") return include ? "an include that names no stack" : "no module"
   if (include && module.charAt(0) !== "/" && module.indexOf("/") !== -1) return "an include by a relative path"

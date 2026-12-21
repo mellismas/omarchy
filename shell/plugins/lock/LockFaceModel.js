@@ -38,7 +38,7 @@ function cadenceSeconds(table, onBattery, profile) {
 // before: each reads as true while missing, and anything but true reads as
 // false once present.
 function parseProbe(text) {
-  var info = null
+  var info
   try {
     info = JSON.parse(String(text || ""))
   } catch (e) {
@@ -69,7 +69,7 @@ function parseProbe(text) {
 // nothing: once offered, the lane stays for the whole lock, and only the
 // daemon's own "not available" or "down" takes it away.
 function parseKeyLane(text) {
-  var info = null
+  var info
   try {
     info = JSON.parse(String(text || ""))
   } catch (e) {

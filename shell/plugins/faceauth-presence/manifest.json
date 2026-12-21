@@ -5,9 +5,7 @@
   "version": "1.0.0",
   "author": "Omarchy",
   "description": "Walk-away lock mode for face authentication: default keeps the session open while anyone looks at the screen and locks once nobody is there, secure locks on the first look that finds a face other than the enrolled user's.",
-  "kinds": [
-    "bar-widget"
-  ],
+  "kinds": ["bar-widget"],
   "entryPoints": {
     "barWidget": "BarWidget.qml"
   },

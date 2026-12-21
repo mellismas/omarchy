@@ -6,13 +6,9 @@
   "author": "Omarchy",
   "description": "Consent window for sudo and polkit requests approved by face.",
   "omarchy": {
-    "capabilities": [
-      "authentication"
-    ]
+    "capabilities": ["authentication"]
   },
-  "kinds": [
-    "service"
-  ],
+  "kinds": ["service"],
   "keepLoaded": true,
   "entryPoints": {
     "service": "Consent.qml"
