@@ -824,3 +824,88 @@ lane_case
 invoke_setup || fail "with Arch's system-local-login, FIDO2 setup writes the key lane" "$(cat "$calls")"
 [[ $(cat "$pamd/omarchy-lock-fido2") == "$lock_expected" ]] || fail "the key lane is written once system-local-login reads" "$(cat "$pamd/omarchy-lock-fido2" 2>&1)"
 pass "FIDO2 setup makes its change to sudo and polkit-1 as a pair, and checks the key lane with system-local-login, before installing, registering or writing anything"
+
+# Regression (round 12, 8-X-15): FIDO2 setup's pair check reads the stack
+# it would write by any spelling: a polkit-1 that includes or substacks
+# sudo by a leading //, or a sudo that includes polkit-1 by one, stops
+# setup with 2, nothing installed, registered or written. With face set
+# up, a key lane name that holds a directory stops it the same way (the
+# 8-X-15 nit), and so does a key lane a stack it would include includes
+# back, which is read as the lane it would write, never the old file
+# (SX-10).
+cp "$SHELL_TEST_DIR/pam-stack/system-local-login" "$SHELL_TEST_DIR/pam-stack/system-login" "$pamd/"
+for top in "auth include /$pamd//sudo" "auth substack /$pamd/sudo"; do
+  reset_run
+  printf '%s\nauth include system-auth\n' "$top" >"$pamd/polkit-1"
+  refused_first "polkit-1 has '$top'"
+  [[ $(cat "$pamd/sudo") == 'auth include system-auth' && $(cat "$pamd/polkit-1") == "$top"$'\nauth include system-auth' ]] || fail "both stacks are left as they were ('$top')" "$(cat "$pamd/sudo" "$pamd/polkit-1")"
+done
+reset_run
+printf 'auth include /%s/polkit-1\n' "$pamd" >"$pamd/sudo"
+cp "$SHELL_TEST_DIR/pam-stack/polkit-1" "$pamd/polkit-1"
+refused_first "sudo includes //polkit-1"
+[[ $(cat "$pamd/sudo") == "auth include /$pamd/polkit-1" ]] && cmp -s "$pamd/polkit-1" "$SHELL_TEST_DIR/pam-stack/polkit-1" || fail "both stacks are left as they were (sudo includes //polkit-1)" "$(cat "$pamd/sudo" "$pamd/polkit-1")"
+lane_case
+mkdir "$pamd/omarchy-lock-fido2"
+rc=0; invoke_setup 2>"$test_tmp/lane.err" || rc=$?
+(( rc == 2 )) || fail "with face set up, FIDO2 setup stops with 2 when the key lane's name holds a directory" "rc=$rc $(cat "$test_tmp/lane.err")"
+! grep -q '^omarchy-pkg-add' "$calls" && [[ ! -s $stages && ! -e $authfile && -d $pamd/omarchy-lock-fido2 ]] || fail "and installs, registers and writes nothing (key lane a directory)" "$(cat "$calls")"
+[[ $(cat "$pamd/sudo") == "$face_sudo"$'\nauth include system-auth' ]] || fail "sudo is left as it was (key lane a directory)" "$(cat "$pamd/sudo")"
+grep -qF "$pamd/omarchy-lock-fido2" "$test_tmp/lane.err" || fail "and names the key lane (a directory)" "$(cat "$test_tmp/lane.err")"
+rmdir "$pamd/omarchy-lock-fido2"
+lane_case
+printf 'auth required pam_deny.so\n' >"$pamd/omarchy-lock-fido2"
+mv "$pamd/system-local-login" "$test_tmp/system-local-login.away"
+printf 'account include omarchy-lock-fido2\n' >"$pamd/system-local-login"
+rc=0; invoke_setup 2>"$test_tmp/lane.err" || rc=$?
+mv "$test_tmp/system-local-login.away" "$pamd/system-local-login"
+(( rc == 2 )) || fail "with face set up, FIDO2 setup stops with 2 when a stack the key lane would include includes it back" "rc=$rc $(cat "$test_tmp/lane.err")"
+! grep -q '^omarchy-pkg-add' "$calls" && [[ ! -s $stages && ! -e $authfile && $(cat "$pamd/omarchy-lock-fido2") == 'auth required pam_deny.so' ]] || fail "and installs, registers and writes nothing (key lane loop)" "$(cat "$calls")"
+grep -qF "$pamd/omarchy-lock-fido2" "$test_tmp/lane.err" && grep -q 'include loop' "$test_tmp/lane.err" || fail "and names the key lane and the loop" "$(cat "$test_tmp/lane.err")"
+reset_run
+pass "FIDO2 setup reads the stacks it would write by any spelling, and refuses a key lane name holding a directory or a lane that would include itself, before installing, registering or writing anything"
+
+# Regression (round 12, 11-X-21): without face, FIDO2's line goes first
+# but below a leading #%PAM-1.0 header, in Arch's sudo and in a polkit-1
+# of the person's own, and a rerun leaves both as they are.
+reset_run
+cp "$SHELL_TEST_DIR/pam-stack/sudo" "$pamd/sudo"
+printf '#%%PAM-1.0\nauth       include      system-auth\naccount    include      system-auth\n' >"$pamd/polkit-1"
+invoke_setup || fail "FIDO2 setup succeeds over Arch's sudo and a polkit-1 with a header" "$(cat "$calls")"
+r12_sudo=$'#%PAM-1.0\n'"$u2f_sudo"$'\n'"$(sed 1d "$SHELL_TEST_DIR/pam-stack/sudo")"
+r12_polkit=$'#%PAM-1.0\nauth      sufficient pam_u2f.so cue authfile=/etc/fido2/fido2\nauth       include      system-auth\naccount    include      system-auth'
+[[ $(cat "$pamd/sudo") == "$r12_sudo" ]] || fail "FIDO2's line goes below sudo's header" "$(cat "$pamd/sudo")"
+[[ $(cat "$pamd/polkit-1") == "$r12_polkit" ]] || fail "FIDO2's line goes below polkit-1's header" "$(cat "$pamd/polkit-1")"
+invoke_setup || fail "a FIDO2 rerun succeeds" "$(cat "$calls")"
+[[ $(cat "$pamd/sudo") == "$r12_sudo" && $(cat "$pamd/polkit-1") == "$r12_polkit" ]] || fail "a FIDO2 rerun leaves both stacks as they are" "$(cat "$pamd/sudo" "$pamd/polkit-1")"
+reset_run
+pass "without face, FIDO2's line goes first below a leading header, and a rerun leaves it there"
+
+# Regression (round 12, 8-X-15 without face & SX-10 cross-include):
+# without face set up, a directory or FIFO at omarchy-lock-fido2 stops
+# FIDO2 setup with 2 before anything is installed, registered or written.
+# With face set up, sudo including an existing plain omarchy-lock-fido2
+# stops FIDO2 setup the same way.
+for kind in dir fifo; do
+  reset_run
+  rm -rf "$pamd/omarchy-lock-face" "$pamd/omarchy-lock-fido2"
+  case $kind in
+    dir) mkdir "$pamd/omarchy-lock-fido2" ;;
+    fifo) mkfifo "$pamd/omarchy-lock-fido2" ;;
+  esac
+  rc=0; invoke_setup 2>"$test_tmp/lane.err" || rc=$?
+  (( rc == 2 )) || fail "without face, FIDO2 setup stops with 2 when omarchy-lock-fido2 is a $kind" "rc=$rc $(cat "$test_tmp/lane.err")"
+  ! grep -q '^omarchy-pkg-add' "$calls" && [[ ! -s $stages && ! -e $authfile ]] || fail "and installs, registers and writes nothing (without face, $kind)" "$(cat "$calls")"
+  [[ $(cat "$pamd/sudo") == 'auth include system-auth' ]] || fail "sudo is left as it was (without face, $kind)" "$(cat "$pamd/sudo")"
+  grep -qF "$pamd/omarchy-lock-fido2" "$test_tmp/lane.err" || fail "and names omarchy-lock-fido2 (without face, $kind)" "$(cat "$test_tmp/lane.err")"
+  rm -rf "$pamd/omarchy-lock-fido2"
+done
+lane_case
+printf 'auth required pam_permit.so\n' >"$pamd/omarchy-lock-fido2"
+printf '%s\nauth include omarchy-lock-fido2\nauth include system-auth\n' "$face_sudo" >"$pamd/sudo"
+rc=0; invoke_setup 2>"$test_tmp/lane.err" || rc=$?
+(( rc == 2 )) || fail "with face set up, FIDO2 setup stops with 2 when sudo includes existing plain omarchy-lock-fido2" "rc=$rc $(cat "$test_tmp/lane.err")"
+! grep -q '^omarchy-pkg-add' "$calls" && [[ ! -s $stages && ! -e $authfile && $(cat "$pamd/omarchy-lock-fido2") == 'auth required pam_permit.so' ]] || fail "and installs, registers and writes nothing (sudo includes omarchy-lock-fido2)" "$(cat "$calls")"
+grep -qF "$pamd/sudo" "$test_tmp/lane.err" && grep -q 'pam_faceauth' "$test_tmp/lane.err" || fail "and names sudo and pam_faceauth (sudo includes omarchy-lock-fido2)" "$(cat "$test_tmp/lane.err")"
+reset_run
+pass "FIDO2 setup refuses non-regular omarchy-lock-fido2 without face, and sudo including omarchy-lock-fido2 with face, before side effects"

@@ -481,3 +481,32 @@ TEST_AUTHDIR="$authdir" TEST_LOCK_PAM="$lock_pam" TEST_PAMD="$pamd" TEST_LOG="$c
 rm -f "$pamd/polkit-1"
 printf 'auth include system-auth\n' >"$pamd/sudo"
 pass "--disable makes its change to sudo and polkit-1 as a pair, and stops with nothing written when polkit-1 would be left empty"
+
+# Regression (round 12, 8-X-15 lock removal): --disable refuses a directory
+# or FIFO at omarchy-lock-fido2 before changing sudo, polkit-1, /etc/fido2
+# or packages.
+for kind in dir fifo; do
+  rm -rf "$authdir" "$lock_pam"
+  mkdir -p "$authdir"
+  printf 'tester:credential-handle,public-key,es256,+presence\n' >"$authdir/fido2"
+  printf 'auth    sufficient pam_u2f.so cue authfile=/etc/fido2/fido2\nauth include system-auth\n' >"$pamd/sudo"
+  printf 'auth      sufficient pam_u2f.so cue authfile=/etc/fido2/fido2\nauth include system-auth\n' >"$pamd/polkit-1"
+  before_sudo=$(cat "$pamd/sudo"); before_polkit=$(cat "$pamd/polkit-1")
+  case $kind in
+    dir) mkdir "$lock_pam" ;;
+    fifo) mkfifo "$lock_pam" ;;
+  esac
+  : >"$calls"
+  rc=0
+  TEST_AUTHDIR="$authdir" TEST_LOCK_PAM="$lock_pam" TEST_PAMD="$pamd" TEST_LOG="$calls" \
+    OMARCHY_PATH="$omarchy_tree" XDG_RUNTIME_DIR="$test_tmp" PATH="$stub_bin:$ROOT/bin:$PATH" \
+    bash "$remove_copy" --disable </dev/null >"$test_tmp/r12.out" 2>&1 || rc=$?
+  (( rc == 1 )) || fail "--disable stops with 1 when omarchy-lock-fido2 is a $kind" "rc=$rc $(cat "$test_tmp/r12.out")"
+  grep -qF "$lock_pam" "$test_tmp/r12.out" || fail "--disable names omarchy-lock-fido2 ($kind)" "$(cat "$test_tmp/r12.out")"
+  [[ $(cat "$pamd/sudo") == "$before_sudo" && $(cat "$pamd/polkit-1") == "$before_polkit" && -f $authdir/fido2 ]] || fail "--disable writes neither stack and keeps the key file ($kind)" "$(cat "$pamd/sudo" "$pamd/polkit-1")"
+  [[ ! -s $calls ]] || fail "--disable runs nothing privileged and drops no package ($kind)" "$(cat "$calls")"
+  rm -rf "$lock_pam"
+done
+rm -f "$pamd/polkit-1"
+printf 'auth include system-auth\n' >"$pamd/sudo"
+pass "--disable stops with nothing written when omarchy-lock-fido2 is a directory or FIFO"

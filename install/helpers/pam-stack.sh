@@ -213,19 +213,25 @@ pam_stack_nul_free() {
 }
 
 # The stacks a pair check (pam_stack_pair_problem) has given the content a
-# change would write, keyed by directory entry (pam_stack_entry). Empty
-# outside a pair check, so every check reads the stacks on disk; inside
+# change would write, keyed by directory entry (pam_stack_entry), and, while
+# a new stack is checked (pam_stack_check_new), that stack too. Empty
+# outside those checks, so every check reads the stacks on disk; inside
 # one, every read goes through pam_stack_proposed_at first.
 declare -gA pam_stack_proposed=()
 pam_stack_hit=""
 
-# FILE's directory entry: its directory with every link in it resolved, as
-# the kernel resolves it (a link, then any `..` after it), and its own
-# name. A publish (pam_stack_write's rename) replaces that entry.
+# FILE's directory entry: the identity (device and inode) of the directory
+# it is in, as the kernel resolves that directory (a link, then any `..`
+# after it), and its own name. Any spelling of one entry (a leading `//`,
+# a doubled `/`, a linked directory) gives the same key, and a hard link,
+# another entry, another key. A publish (pam_stack_write's rename)
+# replaces that entry.
 pam_stack_entry() {
-  local dir
-  dir=$(cd -P -- "$(dirname -- "$1")" 2>/dev/null && pwd -P) || return 1
-  printf '%s/%s' "${dir%/}" "$(basename -- "$1")"
+  local dir id
+  dir=$(dirname -- "$1")
+  [[ -d $dir ]] || return 1
+  id=$(stat -L -c '%d:%i' -- "$dir" 2>/dev/null) && [[ -n $id ]] || return 1
+  printf '%s/%s' "$id" "$(basename -- "$1")"
 }
 
 # Whether FILE, opened as the kernel opens it once the pair check's
@@ -257,18 +263,20 @@ pam_stack_proposed_at() {
 # the key lines, and never substitutes a default for a word it cannot read.
 #
 # face mode (LINE is the face line): every face line goes, and LINE goes
-# after the last fingerprint line (or first). The stack's one key line, our
-# key-fallback line or our pam_u2f line, comes out and goes back right
-# below LINE as a key-fallback line with exactly its words. Any other
-# pam_u2f line, a key line with a word it cannot carry, or a second key
-# line fails it: face never stays below a pam_u2f line.
+# after the last fingerprint line, or with none first, below a leading
+# `#%PAM-1.0` header (so a stack setup wrote whole, LINE below its header,
+# renders as it was, and stays the copy its marker kept). The stack's one
+# key line, our key-fallback line or our pam_u2f line, comes out and goes
+# back right below LINE as a key-fallback line with exactly its words. Any
+# other pam_u2f line, a key line with a word it cannot carry, or a second
+# key line fails it: face never stays below a pam_u2f line.
 #
 # fido2 mode: with a face line, the same rules, and with no key line yet a
 # plain `cue` key-fallback line goes right below the last face line.
-# Without one, our pam_u2f line goes first (a key-fallback line left over
-# is turned back into it, with its words), unless the stack has a pam_u2f
-# line setup did not write, which is left alone with the rest of the file,
-# as Omarchy has always done.
+# Without one, our pam_u2f line goes first, below a leading header too (a
+# key-fallback line left over is turned back into it, with its words),
+# unless the stack has a pam_u2f line setup did not write, which is left
+# alone with the rest of the file, as Omarchy has always done.
 #
 # unfido2 mode: every pam_u2f line and every key-fallback line goes.
 #
@@ -328,9 +336,13 @@ pam_stack_render() {
         kept[++n] = l
       }
       m = 0
+      # With nothing to go after, a line goes first, but below a leading
+      # #%PAM-1.0 header, so a stack setup wrote whole renders as it was.
+      head = (n >= 1 && kept[1] == "#%PAM-1.0") ? 1 : 0
       if (mode == "face") {
         at = 0
         for (i = 1; i <= n; i++) if (on(kept[i], "pam_fprintd")) at = i
+        if (at == 0) at = head
         for (i = 1; i <= at; i++) out[++m] = kept[i]
         out[++m] = face
         if (haskey) out[++m] = fb_line(key)
@@ -342,8 +354,9 @@ pam_stack_render() {
         out[++m] = fb_line(haskey ? key : "cue")
         for (i = at + 1; i <= n; i++) out[++m] = kept[i]
       } else if (mode == "fido2") {
+        for (i = 1; i <= head; i++) out[++m] = kept[i]
         out[++m] = u2f_line(haskey ? key : "cue")
-        for (i = 1; i <= n; i++) out[++m] = kept[i]
+        for (i = head + 1; i <= n; i++) out[++m] = kept[i]
       } else {
         for (i = 1; i <= n; i++) out[++m] = kept[i]
       }
@@ -536,9 +549,10 @@ pam_stack_create() {
 
 # Write FILE, a stack these scripts own whole (a lock screen's), as
 # CONTENT, under the lock the caller holds. Right before it is published,
-# CONTENT is checked as a new stack (pam_stack_new_problem): it, and every
-# stack it would include (system-local-login, and what that includes),
-# must fit the allowlist, and no stack it includes for auth may hold a
+# CONTENT is checked as a new stack (pam_stack_new_problem): FILE must hold
+# nothing yet or a regular file, CONTENT and every stack it would include
+# (system-local-login, and what that includes, FILE read as CONTENT) must
+# fit the allowlist, and no stack it includes for auth may hold a
 # pam_faceauth or pam_u2f line. Otherwise nothing is written and it
 # returns 2, the reason on stderr; 2 too for a write that fails.
 pam_stack_publish_locked() {
@@ -665,12 +679,17 @@ pam_stack_check() {
   pam_stack_check_in "$1" 0
 }
 
-# pam_stack_check for a stack about to be created as FILE with CONTENT:
-# CONTENT must fit the allowlist, and so must every stack it would
-# include, looked up from FILE's directory.
+# pam_stack_check for a stack about to be written as FILE with CONTENT,
+# new or in place of the stack there: CONTENT must fit the allowlist, and
+# so must every stack it would include, looked up from FILE's directory,
+# each read as it would stand once FILE is written. FILE itself is then
+# CONTENT, by any name the kernel would follow to the entry the write
+# replaces (pam_stack_proposed_at), so a stack that would include it is an
+# include loop, never a read of the old file; a hard link to the old file
+# is another stack, which the write leaves as it was.
 pam_stack_check_new() {
-  local -A pam_stack_mark=() pam_stack_tall=()
-  local pam_stack_confdir pam_stack_h=0 out status=0
+  local -A pam_stack_mark=() pam_stack_tall=() pam_stack_outer=()
+  local pam_stack_confdir pam_stack_h=0 out status=0 entry k
   pam_stack_confdir=$(dirname -- "$1")
   pam_stack_where=""
   out=$(pam_stack_scan "" <<<"$2") || status=$?
@@ -678,6 +697,17 @@ pam_stack_check_new() {
     pam_stack_refuse "$1" "$(pam_stack_scan_reason "$out" "$status")"
     return
   fi
+  if ! entry=$(pam_stack_entry "$1"); then
+    pam_stack_refuse "$1" "its directory cannot be read"
+    return
+  fi
+  # The stacks a pair check has proposed, and FILE as CONTENT, open while
+  # the stacks it includes are followed.
+  for k in "${!pam_stack_proposed[@]}"; do pam_stack_outer[$k]=${pam_stack_proposed[$k]}; done
+  local -A pam_stack_proposed=()
+  for k in "${!pam_stack_outer[@]}"; do pam_stack_proposed[$k]=${pam_stack_outer[$k]}; done
+  pam_stack_proposed[$entry]=$2
+  pam_stack_mark[new:$entry]=open
   pam_stack_follow "$1" 0 "$out"
 }
 
@@ -890,13 +920,20 @@ pam_stack_included_problem() {
   return 1
 }
 
-# pam_stack_included_problem for a stack about to be created as FILE with
-# CONTENT: CONTENT and every stack it would include must fit the
-# allowlist, and no stack it would include may hold a pam_faceauth or
-# pam_u2f auth line. Named on stdout; returns 1 when there is none.
+# pam_stack_included_problem for a stack about to be written whole as FILE
+# with CONTENT: whatever is at FILE must be nothing yet or a regular file
+# (or a link to one), which the write's rename can replace; CONTENT and
+# every stack it would include must fit the allowlist (pam_stack_check_new,
+# FILE read as CONTENT); and no stack it would include may hold a
+# pam_faceauth or pam_u2f auth line. Named on stdout; returns 1 when there
+# is none.
 pam_stack_new_problem() {
   local mod status err pam_stack_confdir
   local -A pam_stack_seen=()
+  if [[ -e $1 || -L $1 ]] && [[ ! -f $1 ]]; then
+    echo "$1 (not a regular file, which the write cannot replace)"
+    return 0
+  fi
   if ! err=$(pam_stack_check_new "$1" "$2" 2>&1); then
     echo "$err"
     return 0
@@ -943,12 +980,16 @@ pam_stack_new_problem() {
 # not take over (pam_stack_key_problem; after FIDO2 setup only where a
 # consent line is, as its own check reads them). Last, each FILE and
 # CONTENT pair, a lock screen's stack, must pass as a new stack read
-# against the stacks as they would stand. The first problem is named on
-# stdout, its stack first; returns 1 when there is none.
+# against the stacks as they would stand (pam_stack_new_problem: FILE
+# holds nothing yet or a regular file, and reads as CONTENT), and each
+# lock-stack target is overlaid into pam_stack_proposed before sudo and
+# polkit-1 are post-checked so a sudo or polkit-1 that includes a lock
+# stack sees what setup would write there, never the old file. The first
+# problem is named on stdout, its stack first; returns 1 when there is none.
 pam_stack_pair_problem() {
   local -A pam_stack_proposed=()
   local polkit=$4 create=$7 file mode line old new why problem entry status i
-  local -a steps=("$1" "$2" "$3" "$4" "$5" "$6") stacks=() modes=()
+  local -a steps=("$1" "$2" "$3" "$4" "$5" "$6") stacks=() modes=() locks=()
   for (( i = 0; i < 6; i += 3 )); do
     file=${steps[i]} mode=${steps[i + 1]} line=${steps[i + 2]}
     if [[ ! -e $file && ! -L $file ]] && ! pam_stack_proposed_at "$file"; then
@@ -988,6 +1029,20 @@ pam_stack_pair_problem() {
     fi
     stacks+=("$file") modes+=("$mode")
   done
+  shift 7
+  locks=("$@")
+  for (( i = 0; i + 1 < ${#locks[@]}; i += 2 )); do
+    file=${locks[i]} new=${locks[i + 1]}
+    if [[ -e $file || -L $file ]] && [[ ! -f $file ]]; then
+      echo "$file (it cannot be written: $file (not a regular file, which the write cannot replace))"
+      return 0
+    fi
+    if ! entry=$(pam_stack_entry "$file"); then
+      echo "$file (it cannot be written: $file (its directory cannot be read))"
+      return 0
+    fi
+    pam_stack_proposed[$entry]=$new
+  done
   for i in "${!stacks[@]}"; do
     file=${stacks[i]} mode=${modes[i]}
     if ! why=$(pam_stack_check "$file" 2>&1); then
@@ -1010,13 +1065,11 @@ pam_stack_pair_problem() {
       return 0
     fi
   done
-  shift 7
-  while (( $# >= 2 )); do
-    if problem=$(pam_stack_new_problem "$1" "$2"); then
-      echo "$1 (it cannot be written: $problem)"
+  for (( i = 0; i + 1 < ${#locks[@]}; i += 2 )); do
+    if problem=$(pam_stack_new_problem "${locks[i]}" "${locks[i + 1]}"); then
+      echo "${locks[i]} (it cannot be written: $problem)"
       return 0
     fi
-    shift 2
   done
   return 1
 }

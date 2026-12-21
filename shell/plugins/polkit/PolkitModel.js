@@ -109,7 +109,7 @@ var PAM_READ_LIMIT = 32
 // A path as libpam would open it, with `//`, `/./` and `..` resolved by
 // name (the agent cannot resolve links; a loop through a link runs into the
 // depth bound or the read bound instead, which count the same). An include
-// never reaches here with `..` in it (pamIncludePath).
+// never reaches here with a `.` or `..` part in it (pamIncludePath).
 function pamNormalPath(path) {
   var out = []
   var parts = String(path).split("/")
@@ -124,11 +124,15 @@ function pamNormalPath(path) {
 // The stack an include names (an absolute path as given, a bare name in
 // DIR), or null for a name the agent cannot read as libpam opens it: one
 // with a `..` part, which the kernel takes after any link before it (the
-// agent, reading by name, would land elsewhere), or one ending in `/`,
-// which libpam cannot open as a file at all.
+// agent, reading by name, would land elsewhere); one with a `.` part, which
+// after a file the kernel refuses (ENOTDIR, so libpam fails the include)
+// while a reading by name would drop it and read the file; or one ending
+// in `/`, which libpam cannot open as a file at all. A `.` anywhere is
+// refused, harmless or not, which is simpler and stricter.
 function pamIncludePath(name, dir) {
   var text = String(name)
-  if (text.charAt(text.length - 1) === "/" || text.split("/").indexOf("..") !== -1) return null
+  var parts = text.split("/")
+  if (text.charAt(text.length - 1) === "/" || parts.indexOf("..") !== -1 || parts.indexOf(".") !== -1) return null
   return pamNormalPath(text.charAt(0) === "/" ? text : dir + "/" + text)
 }
 
@@ -139,8 +143,8 @@ function pamIncludePath(name, dir) {
 // and must fit too. READFILE(path) gives a stack's text, or null when it
 // cannot be read (missing, unreadable, not a regular file). Null for: a
 // line off the allowlist (pamLineProblem) in any stack it reaches, a stack
-// it cannot read, an include named with a `..` part or a trailing `/`
-// (pamIncludePath), an include loop (a stack revisited while it is still
+// it cannot read, an include named with a `.` or `..` part or a trailing
+// `/` (pamIncludePath), an include loop (a stack revisited while it is still
 // being read, TOPPATH naming RAW's own path), a stack deeper than
 // PAM_INCLUDE_DEPTH, or more than PAM_READ_LIMIT reads. One walk reads each
 // stack once (by its path) and keeps how deep each reaches, so a stack

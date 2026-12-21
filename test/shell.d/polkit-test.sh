@@ -891,7 +891,7 @@ for (const name of ['/etc/pam.d/link/../lexical', '/etc/pam.d/../pam.d/lexical',
     assert(deep.lines === null && !polkit.faceConsentInLines(deep.lines), 'and so is one in an included stack (' + control + ' ' + JSON.stringify(name) + ')', JSON.stringify(deep))
   }
 }
-for (const name of ['lexical', '/etc/pam.d/lexical', '/etc/pam.d//lexical', '/etc/pam.d/./lexical']) {
+for (const name of ['lexical', '/etc/pam.d/lexical', '/etc/pam.d//lexical']) {
   assert(polkit.faceConsentConfiguredFromPamConfig('auth include ' + name + '\n', read, '/etc/pam.d', '/etc/pam.d/polkit-1'), 'an include of ' + JSON.stringify(name) + ' still reads')
 }
 // The seat's own case, on real files: link/.. would be outside/ to the
@@ -920,3 +920,56 @@ for (const control of ['substac' + K, 'SUBSTAC' + K, 'requisite' + K, 'inc\u0131
 assert(polkit.faceConsentConfiguredFromPamConfig('auth SubStack facestack\n', read, '/etc/pam.d', '/etc/pam.d/polkit-1'), 'an ASCII control in any case still counts')
 JS
 pass "the agent skips comment lines, refuses .. and a trailing / in an include, and counts a control only in ASCII letters"
+
+# Regression (round 12, SX-12): an include with a `.` part anywhere makes
+# the walk not configured. After a file the kernel refuses `.` (ENOTDIR),
+# so libpam fails the include, while a reading by name drops it and reads
+# the file: the agent said face consent was set up for a stack libpam
+# fails. A `.` elsewhere is harmless to the kernel, but refused all the
+# same, which is simpler and stricter. A leading `//` still reads, as
+# libpam and the kernel open it.
+run_node_test <<'JS'
+const fs = require('fs')
+const os = require('os')
+const polkit = requireFromRoot('shell/plugins/polkit/PolkitModel.js')
+const stock = fs.readFileSync(path.join(root, 'test/shell.d/pam-stack/system-auth'), 'utf8')
+const consent = 'auth [success=done auth_err=die default=ignore] pam_faceauth.so socket=/run/faceauth/sock consent'
+const files = { '/etc/pam.d/facestack': consent + '\nauth sufficient pam_fprintd.so\n', '/etc/pam.d/system-auth': stock }
+const read = p => Object.prototype.hasOwnProperty.call(files, p) ? files[p] : null
+for (const name of ['/etc/pam.d/facestack/.', '/etc/pam.d/facestack/./.', '/etc/pam.d/./facestack', '/./etc/pam.d/facestack', '/etc/./pam.d/facestack', '/etc/pam.d/.', '.']) {
+  for (const control of ['include', 'substack']) {
+    const top = polkit.pamWalk('auth ' + control + ' ' + name + '\nauth include system-auth\n', read, '/etc/pam.d', '/etc/pam.d/polkit-1')
+    assert(top.lines === null && !polkit.faceConsentInLines(top.lines) && !polkit.fingerprintInLines(top.lines), 'an ' + control + ' of ' + JSON.stringify(name) + ' is not configured', JSON.stringify(top))
+    files['/etc/pam.d/child'] = 'auth ' + control + ' ' + name + '\n'
+    const deep = polkit.pamWalk('auth include child\nauth include system-auth\n', read, '/etc/pam.d', '/etc/pam.d/polkit-1')
+    assert(deep.lines === null && !polkit.faceConsentInLines(deep.lines), 'and so is one in an included stack (' + control + ' ' + JSON.stringify(name) + ')', JSON.stringify(deep))
+  }
+}
+for (const name of ['facestack', '/etc/pam.d/facestack', '//etc/pam.d/facestack', '/etc/pam.d//facestack', '/etc/pam.d/.facestack']) {
+  files['/etc/pam.d/.facestack'] = files['/etc/pam.d/facestack']
+  assert(polkit.faceConsentConfiguredFromPamConfig('auth include ' + name + '\nauth include system-auth\n', read, '/etc/pam.d', '/etc/pam.d/polkit-1'), 'an include of ' + JSON.stringify(name) + ' still reads')
+}
+// The seats' own case, on real files: the kernel refuses facestack/. and
+// facestack/./. (ENOTDIR), and the agent answers not configured, reading
+// nothing for it, where it read facestack's consent line before.
+const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'polkit-sx12-dot-'))
+try {
+  const pamd = path.join(scratch, 'pamd')
+  fs.mkdirSync(pamd)
+  fs.writeFileSync(path.join(pamd, 'facestack'), consent + '\nauth sufficient pam_fprintd.so\n')
+  const readReal = p => { try { return fs.statSync(p).isFile() ? fs.readFileSync(p, 'utf8') : null } catch (e) { return null } }
+  for (const suffix of ['/.', '/./.']) {
+    const name = path.join(pamd, 'facestack') + suffix
+    let code = 'opens'
+    try { fs.readFileSync(name, 'utf8') } catch (e) { code = e.code }
+    assert(code === 'ENOTDIR', 'the kernel refuses ' + JSON.stringify('facestack' + suffix), code)
+    const walk = polkit.pamWalk('auth include ' + name + '\nauth required pam_deny.so\n', readReal, pamd, path.join(pamd, 'polkit-1'))
+    assert(walk.lines === null && !polkit.faceConsentInLines(walk.lines) && !polkit.fingerprintInLines(walk.lines) && walk.reads === 0, 'the agent reads nothing for ' + JSON.stringify('facestack' + suffix) + ' and answers not configured', JSON.stringify(walk))
+  }
+  const plain = polkit.pamWalk('auth include ' + path.join(pamd, 'facestack') + '\nauth required pam_deny.so\n', readReal, pamd, path.join(pamd, 'polkit-1'))
+  assert(polkit.faceConsentInLines(plain.lines), 'the plain path still reads, and face consent counts', JSON.stringify(plain))
+} finally {
+  fs.rmSync(scratch, { recursive: true, force: true })
+}
+JS
+pass "the agent refuses a . part anywhere in an include, as libpam fails one after a file, and still reads a leading //"

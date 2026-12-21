@@ -682,8 +682,9 @@ no_u2f "$pamd/sudo"
 pass "commented module names are neither placed nor removed"
 
 # A stack from before the window could ask the key has our FIDO2 line above
-# our own face line, and one from the last round the jump form. A rerun of
-# either setup puts face first with the key line below it; a FIDO2 line
+# our own face line, and one from the last round the jump form. A face
+# setup rerun puts face first, below the header (round 12), and a FIDO2
+# rerun keeps it where it is, each with the key line below it; a FIDO2 line
 # setup did not write stays.
 old_order="$u2f_sudo
 $face_jump
@@ -691,7 +692,7 @@ $face_jump
 auth include system-auth"
 printf '%s\n' "$old_order" >"$pamd/sudo"
 keep_pam=1 run_script "$setup" present ok match || fail "setup succeeds on the old order" "$(cat "$calls")"
-[[ $(cat "$pamd/sudo") == "$face_sudo"$'\n'"$fb"$'\n#%PAM-1.0\nauth include system-auth' ]] || fail "a face setup rerun puts the face line first, plain, with the key line below it" "$(cat "$pamd/sudo")"
+[[ $(cat "$pamd/sudo") == $'#%PAM-1.0\n'"$face_sudo"$'\n'"$fb"$'\nauth include system-auth' ]] || fail "a face setup rerun puts the face line first below the header, plain, with the key line below it" "$(cat "$pamd/sudo")"
 grep -q 'Moving the face line in sudo into place' "$out" || fail "setup says it moved the line" "$(cat "$out")"
 printf '%s\n' "$old_order" >"$pamd/sudo"
 run_fido2 || fail "FIDO2 setup succeeds on the old order" "$(cat "$out")"
@@ -979,7 +980,7 @@ pass "the lock file is made root:wheel 0640 whatever the umask and checked on ev
   (( rc == 1 )) || exit 1
   printf '#%%PAM-1.0\nauth       include      system-auth\n' >"$pamd/polkit-1"
   rc=0; pam_stack_create "$pamd/polkit-1" "not this" face "$pam_example_polkit" || rc=$?
-  (( rc == 0 )) && [[ $(cat "$pamd/polkit-1") == "$pam_example_polkit"$'\n#%PAM-1.0\nauth       include      system-auth' ]] || { cat "$pamd/polkit-1"; exit 1; }
+  (( rc == 0 )) && [[ $(cat "$pamd/polkit-1") == $'#%PAM-1.0\n'"$pam_example_polkit"$'\nauth       include      system-auth' ]] || { cat "$pamd/polkit-1"; exit 1; }
   rm -f "$pamd/polkit-1"
   pam_stack_create "$pamd/polkit-1" $'#%PAM-1.0\nauth include system-auth' face "$pam_example_polkit"
   [[ $(cat "$pamd/polkit-1") == $'#%PAM-1.0\nauth include system-auth' ]] || exit 1
@@ -2458,3 +2459,294 @@ else
   )
   pass "the shell's allowlist counts a control only in ASCII letters, in any locale, as libpam does"
 fi
+
+# Regression (round 12, SX-10): a stack written whole in place of the one
+# there (a lock screen's) is checked as the stack it will become. A stack
+# it would include that includes it back, by any name the kernel would
+# follow to the entry the write replaces (its bare name, its absolute path,
+# spelled with a leading or a doubled /, a link to it, a link to its
+# directory, or its own name when that is a link, which the write's rename
+# replaces), is an include loop: the new-stack check, the pair check and
+# the publish refuse it, naming it, and nothing is written. A hard link to
+# the old stack, and the file a link at its name leads to, stay stacks of
+# their own, which the write leaves as they were: they are read as they
+# are, the stack is written, and it then passes pam_stack_check.
+(
+  source "$ROOT/install/helpers/pam-stack.sh"
+  d="$test_tmp/r12-loop"
+  mkdir -p "$d"
+  pam_stack_write() { printf '%s\n' "$2" >"$1.r12" && mv -Tf -- "$1.r12" "$1"; }
+  face='auth      sufficient pam_faceauth.so socket=/run/faceauth/sock consent'
+  pface='auth      [success=done auth_err=die default=ignore] pam_faceauth.so socket=/run/faceauth/sock consent'
+  new=$'auth sufficient pam_faceauth.so socket=/run/faceauth/sock\nauth required pam_deny.so\naccount include system-local-login'
+  lock=$d/omarchy-lock-face
+  bad=""
+  reset() {
+    rm -rf "${d:?}"/*
+    cp "$SHELL_TEST_DIR/pam-stack/system-auth" "$SHELL_TEST_DIR/pam-stack/sudo" "$SHELL_TEST_DIR/pam-stack/polkit-1" "$d/"
+    printf 'auth required pam_deny.so\n' >"$lock"
+  }
+  listing() { { (cd "$d" && ls -lAi --time-style=+%s.%N && cat -- * 2>/dev/null) || true; } | md5sum; }
+  one() {
+    local want=$1 name=$2 inc=$3 rc before problem
+    printf 'account include %s\n' "$inc" >"$d/system-local-login"
+    before=$(listing)
+    rc=0; problem=$(pam_stack_new_problem "$lock" "$new") || rc=$?
+    if (( want == 0 )); then
+      (( rc == 0 )) && [[ $problem == *"include loop"* ]] || bad+="$name: new-stack check rc=$rc ($problem), want the loop; "
+    else
+      (( rc == 1 )) || bad+="$name: new-stack check rc=$rc ($problem), want none; "
+    fi
+    rc=0; problem=$(pam_stack_pair_problem "$d/sudo" face "$face" "$d/polkit-1" face "$pface" "" "$lock" "$new") || rc=$?
+    if (( want == 0 )); then
+      (( rc == 0 )) && [[ $problem == "$lock (it cannot be written: "*"include loop"* ]] || bad+="$name: pair check rc=$rc ($problem), want the lock stack named; "
+    else
+      (( rc == 1 )) || bad+="$name: pair check rc=$rc ($problem), want none; "
+    fi
+    [[ $(listing) == "$before" ]] || bad+="$name: a check changed the directory; "
+    rc=0; pam_stack_publish_locked "$lock" "$new" 2>"$d.err" || rc=$?
+    if (( want == 0 )); then
+      (( rc == 2 )) && [[ $(listing) == "$before" ]] && grep -q 'include loop' "$d.err" || bad+="$name: publish rc=$rc, want 2 with nothing written ($(cat "$d.err")); "
+    else
+      (( rc == 0 )) && [[ -f $lock && ! -L $lock && $(<"$lock") == "$new" ]] || bad+="$name: publish rc=$rc, want it written; "
+      rc=0; pam_stack_check "$lock" 2>"$d.err" || rc=$?
+      (( rc == 0 )) || bad+="$name: the stack written fails pam_stack_check ($(cat "$d.err")); "
+    fi
+  }
+  reset; one 0 "its bare name" omarchy-lock-face
+  reset; one 0 "its absolute path" "$lock"
+  reset; one 0 "its path with a leading and a doubled /" "/$d//omarchy-lock-face"
+  reset; ln -s omarchy-lock-face "$d/alias"; one 0 "a link to it" alias
+  reset; mkdir "$d/sub"; ln -s .. "$d/sub/up"; one 0 "a link to its directory" "$d/sub/up/omarchy-lock-face"
+  reset; mv "$lock" "$d/real"; ln -s real "$lock"; one 0 "its own name, a link the write replaces" omarchy-lock-face
+  reset; ln "$lock" "$d/old"; one 1 "a hard link to the old stack" old
+  reset; mv "$lock" "$d/real"; ln -s real "$lock"; one 1 "the file a link at its name leads to" real
+  # The key lane, written when face is set up and the key goes through the
+  # daemon, the same way.
+  reset
+  printf 'face\n' >"$d/lock-face"
+  printf 'auth      sufficient pam_faceauth.so socket=/run/faceauth/sock key-fallback cue\nauth include system-auth\n' >"$d/sudo"
+  printf 'auth required pam_deny.so\n' >"$d/omarchy-lock-fido2"
+  printf 'account include omarchy-lock-fido2\n' >"$d/system-local-login"
+  before=$(listing)
+  rc=0; pam_stack_key_lane_locked "$d/omarchy-lock-fido2" "$d/lock-face" "$d/sudo" "$d/polkit-1" 2>"$d.err" || rc=$?
+  (( rc == 2 )) && [[ $(listing) == "$before" ]] && grep -q 'include loop' "$d.err" || bad+="the key lane over a stack that includes it: rc=$rc ($(cat "$d.err")); "
+  [[ -z $bad ]] || fail "a stack written in place of one is checked as the stack it will become" "$bad"
+)
+pass "a lock screen stack is checked as the stack it will become: a stack it would include that includes it back, by any name, is a loop, refused with nothing written"
+
+# Regression (round 12, 8-X-15): the pair check keys the stacks it would
+# write by their directory's identity and their name, so any spelling of
+# one (a leading //, a doubled /, a link whose target starts with //, a
+# linked directory whose target does) reads the stack as the first step
+# would leave it; a hard link stays the old file, which the write leaves
+# behind.
+(
+  source "$ROOT/install/helpers/pam-stack.sh"
+  d="$test_tmp/r12-spell"
+  mkdir -p "$d"
+  cp "$SHELL_TEST_DIR/pam-stack/system-auth" "$d/"
+  face='auth      sufficient pam_faceauth.so socket=/run/faceauth/sock consent'
+  pface='auth      [success=done auth_err=die default=ignore] pam_faceauth.so socket=/run/faceauth/sock consent'
+  bad=""
+  pair() {
+    local want=$1 name=$2 rc=0 before after
+    before=$(cd "$d" && ls -lA --time-style=+%s.%N | md5sum)
+    problem=$(pam_stack_pair_problem "$d/sudo" face "$face" "$d/polkit-1" face "$pface" "") || rc=$?
+    after=$(cd "$d" && ls -lA --time-style=+%s.%N | md5sum)
+    (( rc == want )) || bad+="$name: rc=$rc ($problem), want $want; "
+    [[ $before == "$after" ]] || bad+="$name: the directory changed; "
+  }
+  reset() { rm -rf "$d/polkit-1" "$d/alias" "$d/old" "$d/dirlink"; cp "$SHELL_TEST_DIR/pam-stack/sudo" "$d/sudo"; }
+  reset; printf 'auth include /%s//sudo\n' "$d" >"$d/polkit-1"; pair 0 "polkit-1 includes sudo by a leading and a doubled /"
+  [[ $problem == "$d/polkit-1 "* && $problem == *pam_faceauth* ]] || bad+="the leading // is named as '$problem'; "
+  reset; printf 'auth substack /%s/sudo\n' "$d" >"$d/polkit-1"; pair 0 "polkit-1 substacks sudo by a leading //"
+  reset; ln -s "/$d/sudo" "$d/alias"; printf 'auth include alias\n' >"$d/polkit-1"; pair 0 "polkit-1 includes a link to sudo whose target starts with //"
+  reset; ln -s "/$d" "$d/dirlink"; printf 'auth include %s/dirlink/sudo\n' "$d" >"$d/polkit-1"; pair 0 "polkit-1 includes sudo through a linked directory whose target starts with //"
+  reset; cp "$SHELL_TEST_DIR/pam-stack/polkit-1" "$d/polkit-1"; printf 'auth include /%s/polkit-1\n' "$d" >"$d/sudo"; pair 0 "sudo includes polkit-1 by a leading //"
+  [[ $problem == "$d/sudo "* && $problem == *'once both stacks are changed'* ]] || bad+="sudo including //polkit-1 is named as '$problem'; "
+  reset; ln "$d/sudo" "$d/old"; printf 'auth include /%s//old\n' "$d" >"$d/polkit-1"; pair 1 "polkit-1 includes a hard link to the old sudo by a leading //, which the write leaves as it was"
+  reset; ln -s "/$d" "$d/dirlink"; ln "$d/sudo" "$d/old"
+  e=$(pam_stack_entry "$d/sudo")
+  [[ -n $e && $(pam_stack_entry "/$d//sudo") == "$e" && $(pam_stack_entry "$d/dirlink/sudo") == "$e" && $(pam_stack_entry "$d/old") != "$e" ]] || bad+="pam_stack_entry is spelling-free and keeps hard links apart: $e $(pam_stack_entry "/$d//sudo") $(pam_stack_entry "$d/dirlink/sudo") $(pam_stack_entry "$d/old"); "
+  [[ -z $bad ]] || fail "the pair check reads a stack it would write by any spelling" "$bad"
+)
+pass "the pair check reads a stack it would write by any spelling of it, a leading // included, and a hard link as the old file"
+# Face setup, then: a polkit-1 that includes sudo, or a sudo that includes
+# polkit-1, by a leading //, stops setup with 2 before anything is
+# installed or written.
+cp "$SHELL_TEST_DIR/pam-stack/system-local-login" "$SHELL_TEST_DIR/pam-stack/system-login" "$pamd/"
+for top in "auth include /$pamd//sudo" "auth substack /$pamd/sudo"; do
+  rm -rf "$backups"; mkdir -p "$backups"
+  rm -f "$pamd/omarchy-lock-face" "$pamd/omarchy-lock-fido2"
+  printf '#%%PAM-1.0\n%s\naccount include system-auth\n' "$top" >"$pamd/polkit-1"
+  before_polkit=$(cat "$pamd/polkit-1")
+  rc=0; run_script "$setup" present ok match || rc=$?
+  (( rc == 2 )) || fail "face setup stops with 2 when polkit-1 has '$top'" "rc=$rc $(cat "$out")"
+  [[ ! -s $calls ]] || fail "face setup installs, enrolls and writes nothing for '$top'" "$(cat "$calls")"
+  [[ $(cat "$pamd/sudo") == 'auth include system-auth' && $(cat "$pamd/polkit-1") == "$before_polkit" && ! -e $pamd/omarchy-lock-face ]] || fail "face setup leaves both stacks as they were ('$top')" "$(cat "$pamd/sudo" "$pamd/polkit-1")"
+  grep -qF "$pamd/polkit-1" "$out" && grep -q 'pam_faceauth' "$out" || fail "face setup names polkit-1 and the face line it would find in sudo ('$top')" "$(cat "$out")"
+done
+cp "$SHELL_TEST_DIR/pam-stack/polkit-1" "$pamd/polkit-1"
+printf 'auth include /%s/polkit-1\n' "$pamd" >"$pamd/sudo"
+rc=0; keep_pam=1 run_script "$setup" present ok match || rc=$?
+(( rc == 2 )) || fail "face setup stops with 2 when sudo includes polkit-1 by a leading //" "rc=$rc $(cat "$out")"
+[[ ! -s $calls ]] || fail "face setup installs, enrolls and writes nothing when sudo includes //polkit-1" "$(cat "$calls")"
+[[ $(cat "$pamd/sudo") == "auth include /$pamd/polkit-1" ]] && cmp -s "$pamd/polkit-1" "$SHELL_TEST_DIR/pam-stack/polkit-1" || fail "face setup leaves both stacks as they were (sudo includes //polkit-1)" "$(cat "$pamd/sudo" "$pamd/polkit-1")"
+grep -qF "$pamd/sudo" "$out" && grep -q 'once both stacks are changed' "$out" || fail "face setup names sudo, as it would stand (//polkit-1)" "$(cat "$out")"
+rm -f "$pamd/polkit-1"
+rm -rf "$backups"; mkdir -p "$backups"
+printf 'auth include system-auth\n' >"$pamd/sudo"
+pass "face setup stops before anything is installed or written when sudo and polkit-1 include each other by a leading //"
+
+# Regression (round 12, 11-X-21): with no fingerprint line to go after,
+# the face line goes first but below a leading #%PAM-1.0 header, so the
+# polkit-1 setup creates (the header, the consent line, the vendor stack)
+# renders as it was: a second setup leaves it exactly as created, still
+# the copy its marker kept, and removal then deletes it whole, returning
+# polkit to the vendor stack. Arch's sudo keeps its header first through
+# setup, a second setup and removal. FIDO2's line goes below a leading
+# header too, and a face line an older run left above the header goes
+# below it.
+rm -rf "$backups"; mkdir -p "$backups"
+rm -f "$pamd/polkit-1" "$pamd/omarchy-lock-face" "$pamd/omarchy-lock-fido2"
+cp "$SHELL_TEST_DIR/pam-stack/sudo" "$pamd/sudo"
+r12_sudo=$'#%PAM-1.0\n'"$face_sudo"$'\n'"$(sed 1d "$SHELL_TEST_DIR/pam-stack/sudo")"
+keep_pam=1 run_script "$setup" present ok match || fail "setup succeeds over Arch's sudo" "$(cat "$out")"
+[[ $(cat "$pamd/sudo") == "$r12_sudo" ]] || fail "setup puts the consent line below Arch's sudo header" "$(cat "$pamd/sudo")"
+[[ $(cat "$pamd/polkit-1") == "$polkit_expected" ]] && /usr/bin/cmp -s "$pamd/polkit-1" "$backups/polkit-1.created-by-faceauth" || fail "setup creates polkit-1 and keeps its copy" "$(cat "$pamd/polkit-1")"
+keep_pam=1 run_script "$setup" present ok match || fail "a second setup succeeds" "$(cat "$out")"
+[[ $(cat "$pamd/polkit-1") == "$polkit_expected" ]] && /usr/bin/cmp -s "$pamd/polkit-1" "$backups/polkit-1.created-by-faceauth" || fail "a second setup leaves the polkit-1 it created as it was, still its marker's copy" "$(cat "$pamd/polkit-1")"
+[[ $(cat "$pamd/sudo") == "$r12_sudo" ]] || fail "a second setup leaves sudo as the first wrote it" "$(cat "$pamd/sudo")"
+grep -q 'polkit-1 is already configured' "$out" && grep -q 'sudo is already configured' "$out" || fail "a second setup finds both stacks in place" "$(cat "$out")"
+keep_pam=1 run_script "$remove" present ok match || fail "removal after a second setup succeeds" "$(cat "$out")"
+[[ ! -e $pamd/polkit-1 && ! -e $backups/polkit-1.created-by-faceauth ]] || fail "removal after a second setup deletes the polkit-1 setup created, whole, so polkit runs the vendor stack" "$(cat "$pamd/polkit-1" 2>&1)"
+grep -q 'Removing the polkit override that setup created' "$out" || fail "removal says it deleted the override" "$(cat "$out")"
+[[ $(cat "$pamd/sudo") == "$(cat "$SHELL_TEST_DIR/pam-stack/sudo")" ]] || fail "removal restores Arch's sudo as it was" "$(cat "$pamd/sudo")"
+(
+  source "$ROOT/install/helpers/pam-stack.sh"
+  d="$test_tmp/r12-head"
+  mkdir -p "$d"
+  cp "$test_tmp/system-auth" "$d/system-auth"
+  bad=""
+  printf '%s\n' "$polkit_expected" >"$d/polkit-1"
+  [[ $(pam_stack_render "$d/polkit-1" face "$pam_example_polkit") == "$polkit_expected" ]] || bad+="the created polkit-1 renders changed: $(pam_stack_render "$d/polkit-1" face "$pam_example_polkit"); "
+  rc=0; pam_stack_needed "$d/polkit-1" face "$pam_example_polkit" || rc=$?
+  (( rc == 1 )) || bad+="the created polkit-1 needs a change; "
+  printf '%s\n#%%PAM-1.0\nauth       include      system-auth\n' "$pam_example_polkit" >"$d/older"
+  [[ $(pam_stack_render "$d/older" face "$pam_example_polkit") == $'#%PAM-1.0\n'"$pam_example_polkit"$'\nauth       include      system-auth' ]] || bad+="a face line above the header does not go below it: $(pam_stack_render "$d/older" face "$pam_example_polkit"); "
+  plain=$'#%PAM-1.0\nauth       include      system-auth\naccount    include      system-auth'
+  printf '%s\n' "$plain" >"$d/plain"
+  keyed=$(pam_stack_render "$d/plain" fido2 "")
+  [[ $keyed == $'#%PAM-1.0\n'"$u2f_polkit"$'\nauth       include      system-auth\naccount    include      system-auth' ]] || bad+="FIDO2's line does not go below the header: $keyed; "
+  printf '%s\n' "$keyed" >"$d/plain"
+  [[ $(pam_stack_render "$d/plain" fido2 "") == "$keyed" ]] || bad+="FIDO2's line moves on a rerun; "
+  [[ $(pam_stack_render "$d/plain" unfido2 "") == "$plain" ]] || bad+="FIDO2's removal does not restore the stack; "
+  printf '%s\nauth include system-auth\n' "$u2f_polkit" >"$d/bare"
+  [[ $(pam_stack_render "$d/bare" fido2 "") == "$u2f_polkit"$'\nauth include system-auth' ]] || bad+="without a header FIDO2's line still goes first; "
+  [[ -z $bad ]] || fail "a line with nothing to go after goes below a leading header" "$bad"
+)
+rm -rf "$backups"; mkdir -p "$backups"
+rm -f "$pamd/polkit-1" "$pamd/omarchy-lock-face"
+printf 'auth include system-auth\n' >"$pamd/sudo"
+pass "a second face setup leaves the polkit-1 it created as it was, and removal then deletes it whole; a line with nothing to go after goes below a leading header"
+
+# Regression (round 12, 8-X-15 nit): a lock screen stack whose name holds
+# something the write's rename cannot replace (a directory, a link to one,
+# a FIFO, a dangling link) is refused by the pair check and the publish
+# before anything is written, with the stack named; a link to a regular
+# file goes on as before. Face setup with omarchy-lock-face a directory
+# stops with 2 before anything is installed or written.
+(
+  source "$ROOT/install/helpers/pam-stack.sh"
+  d="$test_tmp/r12-lockdir"
+  mkdir -p "$d"
+  writes="$d.writes"
+  : >"$writes"
+  pam_stack_write() { echo "write $1" >>"$writes"; }
+  cp "$SHELL_TEST_DIR/pam-stack/system-auth" "$SHELL_TEST_DIR/pam-stack/system-local-login" "$SHELL_TEST_DIR/pam-stack/system-login" "$SHELL_TEST_DIR/pam-stack/sudo" "$SHELL_TEST_DIR/pam-stack/polkit-1" "$d/"
+  face='auth      sufficient pam_faceauth.so socket=/run/faceauth/sock consent'
+  pface='auth      [success=done auth_err=die default=ignore] pam_faceauth.so socket=/run/faceauth/sock consent'
+  lock_stack=$'#%PAM-1.0\nauth       sufficient                  pam_faceauth.so socket=/run/faceauth/sock timeout=8\nauth       required                    pam_deny.so\naccount    include                     system-local-login'
+  bad=""
+  for name in omarchy-lock-face omarchy-lock-fido2; do
+    for kind in dir dirlink fifo dangling filelink; do
+      rm -rf "${d:?}/$name" "$d/target"
+      case $kind in
+        dir) mkdir "$d/$name" ;;
+        dirlink) mkdir "$d/target"; ln -s target "$d/$name" ;;
+        fifo) mkfifo "$d/$name" ;;
+        dangling) ln -s target "$d/$name" ;;
+        filelink) printf 'auth required pam_deny.so\n' >"$d/target"; ln -s target "$d/$name" ;;
+      esac
+      want=0; [[ $kind == filelink ]] && want=1
+      rc=0; problem=$(pam_stack_pair_problem "$d/sudo" face "$face" "$d/polkit-1" face "$pface" "" "$d/$name" "$lock_stack") || rc=$?
+      (( rc == want )) || bad+="$name as a $kind: pair rc=$rc ($problem), want $want; "
+      (( want == 1 )) || [[ $problem == "$d/$name (it cannot be written: "*"not a regular file"* ]] || bad+="$name as a $kind is named as '$problem'; "
+      : >"$writes"
+      rc=0; pam_stack_publish_locked "$d/$name" "$lock_stack" 2>"$d.err" || rc=$?
+      if (( want == 0 )); then
+        (( rc == 2 )) && [[ ! -s $writes ]] && grep -qF "$d/$name" "$d.err" || bad+="$name as a $kind: publish rc=$rc ($(cat "$writes" "$d.err")); "
+      else
+        (( rc == 0 )) && grep -qx "write $d/$name" "$writes" || bad+="$name as a $kind: publish rc=$rc, want it written; "
+      fi
+    done
+  done
+  rm -rf "${d:?}/omarchy-lock-face" "$d/omarchy-lock-fido2" "$d/target"
+  [[ -z $bad ]] || fail "a lock screen stack that is not a regular file is refused before anything is written" "$bad"
+)
+pass "a lock screen stack that is not a regular file, or a link to one, is refused by the pair check and the publish, with nothing written"
+cp "$SHELL_TEST_DIR/pam-stack/system-local-login" "$SHELL_TEST_DIR/pam-stack/system-login" "$pamd/"
+rm -rf "$backups"; mkdir -p "$backups"
+rm -f "$pamd/polkit-1" "$pamd/omarchy-lock-fido2"
+rm -rf "$pamd/omarchy-lock-face"; mkdir "$pamd/omarchy-lock-face"
+rc=0; run_script "$setup" present ok match || rc=$?
+(( rc == 2 )) || fail "face setup stops with 2 when omarchy-lock-face is a directory" "rc=$rc $(cat "$out")"
+[[ ! -s $calls ]] || fail "face setup installs, enrolls and writes nothing when omarchy-lock-face is a directory" "$(cat "$calls")"
+[[ $(cat "$pamd/sudo") == 'auth include system-auth' && ! -e $pamd/polkit-1 && -d $pamd/omarchy-lock-face ]] || fail "face setup writes neither sudo nor polkit-1 (omarchy-lock-face a directory)" "$(ls -A "$pamd")"
+grep -qF "$pamd/omarchy-lock-face" "$out" || fail "face setup names omarchy-lock-face" "$(cat "$out")"
+rmdir "$pamd/omarchy-lock-face"
+rm -rf "$backups"; mkdir -p "$backups"
+printf 'auth include system-auth\n' >"$pamd/sudo"
+pass "face setup stops before anything is installed or written when omarchy-lock-face is a directory"
+
+# Regression (round 12, SX-10 cross-include & 8-X-15 lock removal):
+# pam_stack_pair_problem overlays lock-stack targets before post-checking
+# sudo and polkit-1, so a sudo or polkit-1 that includes an existing plain
+# omarchy-lock-face (or omarchy-lock-fido2) stops face setup with 2 before
+# anything is installed, enrolled or written. Face removal also refuses a
+# directory at omarchy-lock-face or omarchy-lock-fido2 before changing sudo
+# or polkit-1, and cleans up a dangling symlink at omarchy-lock-face.
+cp "$SHELL_TEST_DIR/pam-stack/system-local-login" "$SHELL_TEST_DIR/pam-stack/system-login" "$pamd/"
+for lock_name in omarchy-lock-face omarchy-lock-fido2; do
+  rm -rf "$backups"; mkdir -p "$backups"
+  rm -f "$pamd/polkit-1" "$pamd/omarchy-lock-face" "$pamd/omarchy-lock-fido2"
+  printf 'auth required pam_permit.so\n' >"$pamd/$lock_name"
+  printf 'auth include %s\nauth include system-auth\n' "$lock_name" >"$pamd/sudo"
+  rc=0; keep_pam=1 run_script "$setup" present ok match || rc=$?
+  (( rc == 2 )) || fail "face setup stops with 2 when sudo includes existing plain $lock_name" "rc=$rc $(cat "$out")"
+  [[ ! -s $calls ]] || fail "face setup installs, enrolls and writes nothing when sudo includes $lock_name" "$(cat "$calls")"
+  [[ $(cat "$pamd/sudo") == "auth include $lock_name"$'\nauth include system-auth' && $(cat "$pamd/$lock_name") == 'auth required pam_permit.so' && ! -e $pamd/polkit-1 ]] || fail "face setup leaves sudo and $lock_name untouched" "$(cat "$pamd/sudo" "$pamd/$lock_name")"
+  grep -qF "$pamd/sudo" "$out" && grep -q 'pam_faceauth' "$out" || fail "face setup names sudo and the lock stack's pam_faceauth line ($lock_name)" "$(cat "$out")"
+done
+for lock_name in omarchy-lock-face omarchy-lock-fido2; do
+  rm -rf "$backups"; mkdir -p "$backups"
+  rm -rf "$pamd/polkit-1" "$pamd/omarchy-lock-face" "$pamd/omarchy-lock-fido2"
+  printf '%s\nauth include system-auth\n' "$face_sudo" >"$pamd/sudo"
+  mkdir "$pamd/$lock_name"
+  rc=0; keep_pam=1 run_script "$remove" present ok match || rc=$?
+  (( rc == 1 )) || fail "face removal stops with 1 when $lock_name is a directory" "rc=$rc $(cat "$out")"
+  [[ ! -s $calls ]] || fail "face removal writes nothing when $lock_name is a directory" "$(cat "$calls")"
+  [[ $(cat "$pamd/sudo") == "$face_sudo"$'\nauth include system-auth' && -d $pamd/$lock_name ]] || fail "face removal leaves sudo and directory $lock_name untouched" "$(cat "$pamd/sudo")"
+  grep -qF "$pamd/$lock_name" "$out" || fail "face removal names directory $lock_name" "$(cat "$out")"
+  rmdir "$pamd/$lock_name"
+done
+rm -rf "$backups"; mkdir -p "$backups"
+rm -f "$pamd/polkit-1" "$pamd/omarchy-lock-face" "$pamd/omarchy-lock-fido2"
+printf '%s\nauth include system-auth\n' "$face_sudo" >"$pamd/sudo"
+ln -s "$pamd/missing-target" "$pamd/omarchy-lock-face"
+keep_pam=1 run_script "$remove" present ok match || fail "face removal cleans up a dangling symlink at omarchy-lock-face" "$(cat "$out")"
+[[ ! -e $pamd/omarchy-lock-face && ! -L $pamd/omarchy-lock-face ]] || fail "dangling symlink at omarchy-lock-face is removed"
+rm -rf "$backups"; mkdir -p "$backups"
+printf 'auth include system-auth\n' >"$pamd/sudo"
+pass "face setup refuses sudo including a lock stack before side effects; face removal refuses directory lock stacks and removes a dangling lock-face symlink"

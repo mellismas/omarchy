@@ -101,6 +101,14 @@ if pam_problem=$(pam_stack_pair_problem /etc/pam.d/sudo unface "" /etc/pam.d/pol
   echo "Keep a line of its own in each stack besides the face line (polkit-1's vendor stack includes system-auth), and keep sudo and polkit-1 from including each other; then run this again." >&2
   exit 1
 fi
+for lock_name in omarchy-lock-fido2 omarchy-lock-face; do
+  pam_file="/etc/pam.d/$lock_name"
+  if [[ -e $pam_file && ! -L $pam_file && ! -f $pam_file ]]; then
+    echo -e "\e[31mFace authentication was not removed: $pam_file is not a regular file.\e[0m" >&2
+    echo "Move or remove $pam_file by hand, then run this again." >&2
+    exit 1
+  fi
+done
 
 # PAM first, always, whatever else is chosen: dropping the module while the
 # stacks reference it would leave them unable to authenticate. The lock
@@ -134,7 +142,7 @@ if (( polkit_status == 1 )); then
 fi
 # The marker was the directory's only file.
 if sudo test -d "$marker_dir"; then sudo rmdir "$marker_dir" 2>/dev/null || true; fi
-if [[ -f /etc/pam.d/omarchy-lock-face ]]; then
+if [[ -e /etc/pam.d/omarchy-lock-face || -L /etc/pam.d/omarchy-lock-face ]]; then
   echo "Removing lock screen face authentication..."
   pam_stack_remove /etc/pam.d/omarchy-lock-face
 fi
