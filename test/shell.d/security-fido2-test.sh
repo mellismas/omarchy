@@ -909,3 +909,50 @@ rc=0; invoke_setup 2>"$test_tmp/lane.err" || rc=$?
 grep -qF "$pamd/sudo" "$test_tmp/lane.err" && grep -q 'pam_faceauth' "$test_tmp/lane.err" || fail "and names sudo and pam_faceauth (sudo includes omarchy-lock-fido2)" "$(cat "$test_tmp/lane.err")"
 reset_run
 pass "FIDO2 setup refuses non-regular omarchy-lock-fido2 without face, and sudo including omarchy-lock-fido2 with face, before side effects"
+
+# r13-fido2-start
+for state in absent sudo-only; do
+  for service in sudo polkit-1; do
+    for how in include link; do
+      reset_run
+      printf 'auth include system-auth\n' >"$pamd/polkit-1"
+      if [[ $state == sudo-only ]]; then
+        printf '%s\n' "$lock_face" >"$pamd/omarchy-lock-face"
+        printf '%s\nauth include system-auth\n' "$face_sudo" >"$pamd/sudo"
+      fi
+      lane="$pamd/omarchy-lock-fido2"
+      if [[ $how == include ]]; then
+        printf 'account required pam_unix.so\n' >"$lane"
+        printf 'account include omarchy-lock-fido2\n' >>"$pamd/$service"
+      else
+        # A service already in its final form keeps the link on a rerun.
+        if [[ $service == polkit-1 ]]; then
+          printf '%s\n' "$u2f_polkit" >"$lane"
+        elif [[ $state == sudo-only ]]; then
+          printf '%s\n%s\n' "$face_sudo" 'auth      sufficient pam_faceauth.so socket=/run/faceauth/sock key-fallback cue' >"$lane"
+        else
+          printf '%s\n' "$u2f_sudo" >"$lane"
+        fi
+        printf 'auth include system-auth\n' >>"$lane"
+        ln -sf omarchy-lock-fido2 "$pamd/$service"
+      fi
+      rc=0
+      invoke_setup 2>"$test_tmp/r13.err" || rc=$?
+      (( rc == 2 )) && ! grep -q '^omarchy-pkg-add' "$calls" && [[ ! -s $stages && ! -e $authfile ]] ||
+        fail "FIDO2 refuses lane removal before setup ($state face, $service, $how)" "rc=$rc $(cat "$test_tmp/r13.err")"
+      grep -qF "$pamd/$service" "$test_tmp/r13.err" && [[ -f $lane ]] ||
+        fail "preflight names $service and keeps its key lane" "$(cat "$test_tmp/r13.err")"
+      [[ $how != link ]] || rm "$pamd/$service"
+    done
+  done
+done
+reset_run
+printf 'auth sufficient pam_faceauth.so key-unlock\nauth sufficient pam_u2f.so custom\n' >"$pamd/sudo"
+rc=0
+invoke_setup 2>"$test_tmp/r13.err" || rc=$?
+(( rc == 2 )) && ! grep -q '^omarchy-pkg-add' "$calls" && [[ ! -s $stages && ! -e $authfile ]] ||
+  fail "FIDO2 refuses key-unlock beside a custom key line" "rc=$rc $(cat "$test_tmp/r13.err")"
+grep -q key-unlock "$test_tmp/r13.err" || fail "FIDO2 setup explains the lock-only line" "$(cat "$test_tmp/r13.err")"
+reset_run
+pass "FIDO2 setup refuses to remove a required key lane and rejects key-unlock before keeping custom lines"
+# r13-fido2-end

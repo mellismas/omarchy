@@ -510,3 +510,30 @@ done
 rm -f "$pamd/polkit-1"
 printf 'auth include system-auth\n' >"$pamd/sudo"
 pass "--disable stops with nothing written when omarchy-lock-fido2 is a directory or FIFO"
+
+# r13-fido2-remove-start
+for service in sudo polkit-1 key-unlock; do
+  mkdir -p "$authdir"
+  printf 'synthetic\n' >"$authdir/fido2"
+  printf 'account required pam_unix.so\n' >"$lock_pam"
+  for file in sudo polkit-1; do
+    printf 'auth sufficient pam_u2f.so cue authfile=/etc/fido2/fido2\nauth include system-auth\n' >"$pamd/$file"
+  done
+  if [[ $service == key-unlock ]]; then
+    printf 'auth sufficient pam_faceauth.so key-unlock\n' >>"$pamd/sudo"
+    expected=key-unlock
+  else
+    printf 'account include omarchy-lock-fido2\n' >>"$pamd/$service"
+    expected=$lock_pam
+  fi
+  before_sudo=$(<"$pamd/sudo")
+  before_polkit=$(<"$pamd/polkit-1")
+  rc=0
+  invoke_remove 2>"$test_tmp/r13.err" || rc=$?
+  (( rc == 1 )) && grep -qF "$expected" "$test_tmp/r13.err" ||
+    fail "--disable explains the refusal ($service)" "rc=$rc $(cat "$test_tmp/r13.err")"
+  [[ ! -s $calls && -f $lock_pam && -f $authdir/fido2 && $(<"$pamd/sudo") == "$before_sudo" && $(<"$pamd/polkit-1") == "$before_polkit" ]] ||
+    fail "--disable changes nothing ($service)" "$(cat "$calls")"
+done
+pass "--disable preserves a required key lane and refuses key-unlock in sudo"
+# r13-fido2-remove-end

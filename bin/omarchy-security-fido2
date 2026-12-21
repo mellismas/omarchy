@@ -156,17 +156,11 @@ check_key_lines() {
       exit 2
     fi
   done
-  # The change itself, to both stacks as a pair, and the lock screen's key
-  # lane where face is set up (the lane is written only then).
-  local create="" lane=()
+  # Decide whether the lock screen keeps its key lane from the new stacks.
+  local create=""
   [[ -e /etc/pam.d/polkit-1 || -L /etc/pam.d/polkit-1 ]] || create=$fido2_polkit_stack
-  [[ ! -f /etc/pam.d/omarchy-lock-face ]] || lane=(/etc/pam.d/omarchy-lock-fido2 "$pam_stack_key_lane_stack")
-  if [[ ! -f /etc/pam.d/omarchy-lock-face && ( -e /etc/pam.d/omarchy-lock-fido2 || -L /etc/pam.d/omarchy-lock-fido2 ) && ! -f /etc/pam.d/omarchy-lock-fido2 ]]; then
-    echo -e "\e[31m/etc/pam.d/omarchy-lock-fido2 is not a regular file, so this setup cannot remove it.\e[0m" >&2
-    echo "Move or remove /etc/pam.d/omarchy-lock-fido2 by hand, then run this setup again." >&2
-    exit 2
-  fi
-  if problems=$(pam_stack_pair_problem /etc/pam.d/sudo fido2 "" /etc/pam.d/polkit-1 fido2 "" "$create" "${lane[@]}"); then
+  if problems=$(pam_stack_pair_problem /etc/pam.d/sudo fido2 "" /etc/pam.d/polkit-1 fido2 "" "$create" \
+    --key-lane "$lock_pam" /etc/pam.d/omarchy-lock-face); then
     echo -e "\e[31mThis setup cannot change sudo and polkit-1 together as it would change them, or write the lock screen's key lane:\e[0m" >&2
     printf '  %s\n' "$problems" >&2
     echo "Keep sudo and polkit-1 from including each other, keep each key line to one this setup can carry over, and make every stack the key lane includes (system-local-login, and the stacks it includes) a readable regular file of plain lines; then run this setup again." >&2
@@ -370,15 +364,10 @@ check_included_key_lines() {
   # exactly as remove_pam_config makes it (pam_stack_pair_problem): a
   # polkit-1 the change would leave empty, say, stops here, before sudo is
   # written.
-  if problem=$(pam_stack_pair_problem /etc/pam.d/sudo unfido2 "" /etc/pam.d/polkit-1 unfido2 "" ""); then
+  if problem=$(pam_stack_pair_problem /etc/pam.d/sudo unfido2 "" /etc/pam.d/polkit-1 unfido2 "" "" "$lock_pam" ""); then
     echo -e "\e[31mFIDO2 authentication was not removed: sudo and polkit-1 cannot both be changed as intended.\e[0m" >&2
     printf '  %s\n' "$problem" >&2
     echo "Keep a line of its own in each stack besides the FIDO2 line (polkit-1's vendor stack includes system-auth), and keep sudo and polkit-1 from including each other; then run this again." >&2
-    exit 1
-  fi
-  if [[ -e /etc/pam.d/omarchy-lock-fido2 && ! -L /etc/pam.d/omarchy-lock-fido2 && ! -f /etc/pam.d/omarchy-lock-fido2 ]]; then
-    echo -e "\e[31mFIDO2 authentication was not removed: /etc/pam.d/omarchy-lock-fido2 is not a regular file.\e[0m" >&2
-    echo "Move or remove /etc/pam.d/omarchy-lock-fido2 by hand, then run this again." >&2
     exit 1
   fi
 }

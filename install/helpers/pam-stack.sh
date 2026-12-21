@@ -141,6 +141,7 @@ function on(l, mod,   m, t, n, ty) { ty = act(l); sub(/^[ \t]+/, "", ty); sub(/[
 function wds(l, w,   a, n, k, m) { n = split(act(l), a, /[ \t]+/); m = 0; for (k = 1; k <= n; k++) if (a[k] != "") w[++m] = a[k]; return m }
 function has(l, word,   w, n, k) { n = wds(l, w); for (k = 1; k <= n; k++) if (w[k] == word) return 1; return 0 }
 function is_fb(l) { return on(l, "pam_faceauth") && has(l, "key-fallback") }
+function is_unlock(l) { return on(l, "pam_faceauth") && has(l, "key-unlock") && !has(l, "key-fallback") }
 function is_face(l) { return on(l, "pam_faceauth") && !has(l, "key-fallback") && !has(l, "key-unlock") }
 function opts(cue, pin, uv,   s) { s = (cue ? "cue" : ""); if (pin != "") s = s (s == "" ? "" : " ") "pinverification=" pin; if (uv != "") s = s (s == "" ? "" : " ") "userverification=" uv; return s }
 function words_opts(w, n, from, allow,   k, key, seen, cue, pin, uv) {
@@ -184,6 +185,7 @@ function problems(n, line, out,   i, keys, m) {
   keys = 0; m = 0
   for (i = 1; i <= n; i++) if (unread(line[i])) out[++m] = line[i] " (" bad(line[i]) ")"
   for (i = 1; i <= n; i++) {
+    if (is_unlock(line[i])) out[++m] = act(line[i]) " (lock-screen key-unlock does not belong in sudo or polkit-1)"
     if (!on(line[i], "pam_u2f") && !is_fb(line[i])) continue
     keys++
     if (key_opts(line[i]) == "-") out[++m] = act(line[i]) " (a word, control or key file it cannot carry)"
@@ -217,7 +219,7 @@ pam_stack_nul_free() {
 # a new stack is checked (pam_stack_check_new), that stack too. Empty
 # outside those checks, so every check reads the stacks on disk; inside
 # one, every read goes through pam_stack_proposed_at first.
-declare -gA pam_stack_proposed=()
+declare -gA pam_stack_proposed=() pam_stack_removed=()
 pam_stack_hit=""
 
 # FILE's directory entry: the identity (device and inode) of the directory
@@ -237,15 +239,20 @@ pam_stack_entry() {
 # Whether FILE, opened as the kernel opens it once the pair check's
 # changes are written, reads a stack the check has given new content: FILE
 # is that stack's entry, or a link FILE leads through, one link at a time,
-# is. Leaves that entry in pam_stack_hit. A name ending in `/` is never a
+# is. Returns 0 for a write, 2 for a removal (both leave the entry in
+# pam_stack_hit), or 1 for no change. A name ending in `/` is never a
 # stack (ENOTDIR), and nothing is proposed outside a pair check.
 pam_stack_proposed_at() {
   local path=$1 hops=0 entry target
   pam_stack_hit=""
-  (( ${#pam_stack_proposed[@]} )) || return 1
-  while (( hops++ < 40 )); do
+  (( ${#pam_stack_proposed[@]} || ${#pam_stack_removed[@]} )) || return 1
+  while (( hops++ <= 40 )); do
     [[ $path != */ ]] || return 1
     entry=$(pam_stack_entry "$path") || return 1
+    if [[ -n ${pam_stack_removed[$entry]+x} ]]; then
+      pam_stack_hit=$entry
+      return 2
+    fi
     if [[ -n ${pam_stack_proposed[$entry]+x} ]]; then
       pam_stack_hit=$entry
       return 0
@@ -256,6 +263,13 @@ pam_stack_proposed_at() {
     path=$target
   done
   return 1
+}
+
+# Whether FILE has an entry after the changes, counting dangling links
+# so that a subsequent read will diagnose them.
+pam_stack_exists() {
+  pam_stack_proposed_at "$1" && return 0
+  (( $? != 2 )) && [[ -e $1 || -L $1 ]]
 }
 
 # Print FILE as it should be, or fail (status 3, the reason on stderr)
@@ -293,6 +307,9 @@ pam_stack_render() {
   local file=$1 mode=$2 line=$3 u2fbase problem src=$1 content=""
   if pam_stack_proposed_at "$file"; then
     src=- content=${pam_stack_proposed[$pam_stack_hit]}
+  elif (( $? == 2 )); then
+    echo "$file (no such stack)" >&2
+    return 3
   else
     pam_stack_regular "$file" || return
   fi
@@ -301,12 +318,13 @@ pam_stack_render() {
     return 3
   fi
   u2fbase=$(pam_stack_u2f_base "$file")
-  awk -v mode="$mode" -v face="$line" -v u2fbase="$u2fbase" "$pam_stack_awk_lib"'
+  LC_ALL=C awk -v mode="$mode" -v face="$line" -v u2fbase="$u2fbase" "$pam_stack_awk_lib"'
     { line[NR] = $0 }
     END {
       if ((c = conted(NR, line))) { print "cannot read a line off the allowlist (" bad(line[c]) "): " line[c] > "/dev/stderr"; exit 3 }
       faces = 0; custom = 0; fbs = 0; badfb = 0
       for (i = 1; i <= NR; i++) {
+        if (is_unlock(line[i])) { print "lock-screen key-unlock does not belong in sudo or polkit-1" > "/dev/stderr"; exit 3 }
         if (is_face(line[i])) faces++
         if (on(line[i], "pam_u2f") && u2f_opts(line[i]) == "-") custom = 1
         if (is_fb(line[i])) { fbs++; if (fb_opts(line[i]) == "-") badfb = 1 }
@@ -374,6 +392,9 @@ pam_stack_key_problem() {
   local status=0 src=$1 content=""
   if pam_stack_proposed_at "$1"; then
     src=- content=${pam_stack_proposed[$pam_stack_hit]}
+  elif (( $? == 2 )); then
+    echo "$1 (no such stack)"
+    return 0
   elif [[ ! -f $1 || ! -r $1 ]]; then
     echo "$1 (not a regular file it can read)"
     return 0
@@ -381,7 +402,7 @@ pam_stack_key_problem() {
     echo "$1 (a NUL byte, which libpam reads a line only up to)"
     return 0
   fi
-  awk "$pam_stack_awk_lib"'
+  LC_ALL=C awk "$pam_stack_awk_lib"'
     { line[NR] = $0 }
     END { m = problems(NR, line, why); for (i = 1; i <= m; i++) print why[i]; exit (m ? 0 : 1) }
   ' "$src" <<<"$content" || status=$?
@@ -405,12 +426,13 @@ pam_stack_landed() {
   local mode=$1 line=$2 old=$3 new=$4 file=$5 u2fbase
   pam_stack_included_problem "$file" >/dev/null && return 1
   u2fbase=$(pam_stack_u2f_base "$file")
-  awk -v mode="$mode" -v face="$line" -v u2fbase="$u2fbase" "$pam_stack_awk_lib"'
+  LC_ALL=C awk -v mode="$mode" -v face="$line" -v u2fbase="$u2fbase" "$pam_stack_awk_lib"'
     function rest(a, n, r,   i, k) { k = 0; for (i = 1; i <= n; i++) if (!on(a[i], "pam_faceauth") && !on(a[i], "pam_u2f")) r[++k] = a[i]; return k }
+    is_unlock($0) { unlock = 1 }
     FNR == NR { o[FNR] = $0; no = FNR; next }
     { w[FNR] = $0; nw = FNR }
     END {
-      if (conted(no, o) || conted(nw, w)) exit 1
+      if (unlock || conted(no, o) || conted(nw, w)) exit 1
       a = rest(o, no, r1); b = rest(w, nw, r2)
       if (a != b) exit 1
       for (i = 1; i <= a; i++) if (r1[i] != r2[i]) exit 1
@@ -587,26 +609,29 @@ auth       sufficient                  pam_faceauth.so socket=/run/faceauth/sock
 auth       required                    pam_deny.so
 account    include                     system-local-login'
 
-# Write the key lane LANE when face is set up (its lock lane FACE is there)
-# and the key goes through the daemon: SUDO, sudo's stack, has our
-# key-fallback line, and neither it nor POLKIT has any pam_u2f line, which
-# would read the key outside the daemon. Remove it otherwise. Returns 0 for
-# a change, 1 for none, 2 for a failure. Each check must answer for certain
-# (pam_stack_has_line 0 or 1): a stack it cannot tell about leaves the lane
-# as it is and returns 2. The lane is written only once it passes as a new
-# stack (pam_stack_publish_locked), the stacks it includes with it.
+# The pair check and the locked edit decide from the same stacks. Return
+# 0 to write the key lane, 1 to remove it and 2 if any read failed.
+pam_stack_wants_key_lane() {
+  local face=$1 sudo_stack=$2 polkit_stack=$3 fb=0 u2f=0 polkit_u2f=0
+  pam_stack_exists "$face" || return 1
+  [[ -n $pam_stack_hit || -f $face ]] || return 1
+  pam_stack_has_line "$sudo_stack" pam_faceauth key-fallback || fb=$?
+  pam_stack_has_line "$sudo_stack" pam_u2f || u2f=$?
+  pam_stack_has_line "$polkit_stack" pam_u2f || polkit_u2f=$?
+  (( fb == 2 || u2f == 2 || polkit_u2f == 2 )) && return 2
+  (( fb == 0 && u2f == 1 && polkit_u2f == 1 ))
+}
+
+# Publish only when face is set up and the key goes through the daemon.
+# A stack we cannot read leaves the lane as it is.
 pam_stack_key_lane_locked() {
-  local lane=$1 face=$2 sudo_stack=$3 polkit_stack=$4 fb=0 u2f=0 polkit_u2f=0
-  if [[ -f $face ]]; then
-    pam_stack_has_line "$sudo_stack" pam_faceauth key-fallback || fb=$?
-    pam_stack_has_line "$sudo_stack" pam_u2f || u2f=$?
-    pam_stack_has_line "$polkit_stack" pam_u2f || polkit_u2f=$?
-    (( fb == 2 || u2f == 2 || polkit_u2f == 2 )) && return 2
-    if (( fb == 0 && u2f == 1 && polkit_u2f == 1 )); then
-      [[ -f $lane && ! -L $lane && $(<"$lane") == "$pam_stack_key_lane_stack" ]] && return 1
-      pam_stack_publish_locked "$lane" "$pam_stack_key_lane_stack" || return 2
-      return 0
-    fi
+  local lane=$1
+  if pam_stack_wants_key_lane "$2" "$3" "$4"; then
+    [[ -f $lane && ! -L $lane && $(<"$lane") == "$pam_stack_key_lane_stack" ]] && return 1
+    pam_stack_publish_locked "$lane" "$pam_stack_key_lane_stack" || return 2
+    return 0
+  elif (( $? == 2 )); then
+    return 2
   fi
   pam_stack_remove_locked "$lane"
 }
@@ -633,11 +658,13 @@ pam_stack_u2f_extras() {
     echo "a stack off the allowlist ($pam_stack_where), which it cannot read"
     return 1
   fi
-  awk "$pam_stack_awk_lib"'
+  LC_ALL=C awk "$pam_stack_awk_lib"'
+    is_unlock($0) { unlock = 1 }
     unread($0) { c = 1 }
     is_fb($0) { fbs++; fl = $0 }
     on($0, "pam_u2f") { u2fs++; ul = $0 }
     END {
+      if (unlock) { print "a lock-screen key-unlock line in sudo or polkit-1"; exit 1 }
       if (c) { print "a line off the allowlist, which it cannot read"; exit 1 }
       if (fbs && u2fs) { print "a pam_u2f line beside the key-fallback line"; exit 1 }
       if (fbs + u2fs != 1) { print (fbs + u2fs ? "more than one key line" : "no FIDO2 line"); exit 1 }
@@ -688,7 +715,7 @@ pam_stack_check() {
 # include loop, never a read of the old file; a hard link to the old file
 # is another stack, which the write leaves as it was.
 pam_stack_check_new() {
-  local -A pam_stack_mark=() pam_stack_tall=() pam_stack_outer=()
+  local -A pam_stack_mark=() pam_stack_tall=() pam_stack_outer=() outer_removed=()
   local pam_stack_confdir pam_stack_h=0 out status=0 entry k
   pam_stack_confdir=$(dirname -- "$1")
   pam_stack_where=""
@@ -704,8 +731,11 @@ pam_stack_check_new() {
   # The stacks a pair check has proposed, and FILE as CONTENT, open while
   # the stacks it includes are followed.
   for k in "${!pam_stack_proposed[@]}"; do pam_stack_outer[$k]=${pam_stack_proposed[$k]}; done
-  local -A pam_stack_proposed=()
+  for k in "${!pam_stack_removed[@]}"; do outer_removed[$k]=1; done
+  local -A pam_stack_proposed=() pam_stack_removed=()
+  for k in "${!outer_removed[@]}"; do pam_stack_removed[$k]=1; done
   for k in "${!pam_stack_outer[@]}"; do pam_stack_proposed[$k]=${pam_stack_outer[$k]}; done
+  unset 'pam_stack_removed[$entry]'
   pam_stack_proposed[$entry]=$2
   pam_stack_mark[new:$entry]=open
   pam_stack_follow "$1" 0 "$out"
@@ -753,7 +783,7 @@ pam_stack_check_in() {
   # is another stack from then on.
   if pam_stack_proposed_at "$file"; then
     key=$pam_stack_hit id="new:$pam_stack_hit"
-  elif [[ ! -e $file && ! -L $file ]]; then
+  elif (( $? == 2 )) || [[ ! -e $file && ! -L $file ]]; then
     pam_stack_refuse "$file" "no such stack"
     return
   elif [[ ! -f $file ]]; then
@@ -828,7 +858,7 @@ pam_stack_has_line() {
   local pam_stack_own=${pam_stack_own:-1} pam_stack_confdir
   local -A pam_stack_seen=()
   pam_stack_where=""
-  [[ -e $1 || -L $1 ]] || pam_stack_proposed_at "$1" || return 1
+  pam_stack_exists "$1" || return 1
   pam_stack_check "$1" 2>/dev/null || return 2
   pam_stack_confdir=$(dirname -- "$1")
   pam_stack_find "$1" "$2" "${3:-}" "$pam_stack_own"
@@ -845,7 +875,7 @@ pam_stack_included_line() {
 # lines (counted when OWN is 1) hold an auth line of MOD, with WORD when
 # given; 1 when they do not.
 pam_stack_find_awk() {
-  awk -v mod="$1" -v word="$2" -v own="$3" "$pam_stack_awk_lib"'
+  LC_ALL=C awk -v mod="$1" -v word="$2" -v own="$3" "$pam_stack_awk_lib"'
     own && on($0, mod) && (word == "" || has($0, word)) { found = 1 }
     {
       n = wds($0, w); t = tolower(w[1]); sub(/^-/, "", t); c = tolower(w[2])
@@ -863,6 +893,9 @@ pam_stack_find() {
   if [[ -n $file ]]; then
     if pam_stack_proposed_at "$file"; then
       key=$pam_stack_hit id="new:$pam_stack_hit"
+    elif (( $? == 2 )); then
+      pam_stack_where=$file
+      return 2
     else
       id=$(stat -L -c '%d:%i' -- "$file" 2>/dev/null) || { pam_stack_where=$file; return 2; }
     fi
@@ -900,7 +933,7 @@ pam_stack_find() {
 # neither module in system-auth, has none.
 pam_stack_included_problem() {
   local mod status err
-  [[ -e $1 || -L $1 ]] || pam_stack_proposed_at "$1" || return 1
+  pam_stack_exists "$1" || return 1
   if ! err=$(pam_stack_check "$1" 2>&1); then
     echo "$err"
     return 0
@@ -963,7 +996,7 @@ pam_stack_new_problem() {
 # to the checks the next run makes first. Nothing is written.
 #
 #   pam_stack_pair_problem SUDO SUDO_MODE SUDO_LINE \
-#     POLKIT POLKIT_MODE POLKIT_LINE POLKIT_NEW [FILE CONTENT]...
+#     POLKIT POLKIT_MODE POLKIT_LINE POLKIT_NEW [FILE CONTENT | --key-lane LANE FACE]...
 #
 # SUDO, where it is there, is rendered in SUDO_MODE with SUDO_LINE
 # (pam_stack_render) and, where that changes it, compared with what it was
@@ -978,21 +1011,18 @@ pam_stack_new_problem() {
 # includes polkit-1 is held to the polkit-1 the second step would write),
 # and after a setup (face or fido2 mode) hold no key line a setup could
 # not take over (pam_stack_key_problem; after FIDO2 setup only where a
-# consent line is, as its own check reads them). Last, each FILE and
-# CONTENT pair, a lock screen's stack, must pass as a new stack read
-# against the stacks as they would stand (pam_stack_new_problem: FILE
-# holds nothing yet or a regular file, and reads as CONTENT), and each
-# lock-stack target is overlaid into pam_stack_proposed before sudo and
-# polkit-1 are post-checked so a sudo or polkit-1 that includes a lock
-# stack sees what setup would write there, never the old file. The first
-# problem is named on stdout, its stack first; returns 1 when there is none.
+# consent line is, as its own check reads them). A lock stack's CONTENT
+# is a write when nonempty and a removal otherwise. Decide --key-lane
+# after the preceding changes. Check each service against the final
+# entries, including links left in place, and each lock write as a new
+# stack. Print the first problem, or return 1 when there is none.
 pam_stack_pair_problem() {
-  local -A pam_stack_proposed=()
-  local polkit=$4 create=$7 file mode line old new why problem entry status i
-  local -a steps=("$1" "$2" "$3" "$4" "$5" "$6") stacks=() modes=() locks=()
+  local -A pam_stack_proposed=() pam_stack_removed=() locks=()
+  local sudo_stack=$1 polkit=$4 create=$7 file mode line old new why problem entry status i
+  local -a steps=("$1" "$2" "$3" "$4" "$5" "$6") stacks=() modes=() expected=()
   for (( i = 0; i < 6; i += 3 )); do
     file=${steps[i]} mode=${steps[i + 1]} line=${steps[i + 2]}
-    if [[ ! -e $file && ! -L $file ]] && ! pam_stack_proposed_at "$file"; then
+    if ! pam_stack_exists "$file"; then
       [[ $file == "$polkit" && -n $create ]] || continue
       if problem=$(pam_stack_new_problem "$file" "$create"); then
         echo "$file (it cannot be created: $problem)"
@@ -1000,7 +1030,7 @@ pam_stack_pair_problem() {
       fi
       old="" new=$create
     else
-      if pam_stack_proposed_at "$file"; then
+      if [[ -n $pam_stack_hit ]]; then
         old=${pam_stack_proposed[$pam_stack_hit]}
       elif ! why=$(pam_stack_regular "$file" 2>&1); then
         echo "$file ($why)"
@@ -1025,26 +1055,64 @@ pam_stack_pair_problem() {
         echo "$file (its directory cannot be read)"
         return 0
       fi
+      unset 'pam_stack_removed[$entry]'
       pam_stack_proposed[$entry]=$new
     fi
-    stacks+=("$file") modes+=("$mode")
+    stacks+=("$file") modes+=("$mode") expected+=("$new")
   done
   shift 7
-  locks=("$@")
-  for (( i = 0; i + 1 < ${#locks[@]}; i += 2 )); do
-    file=${locks[i]} new=${locks[i + 1]}
-    if [[ -e $file || -L $file ]] && [[ ! -f $file ]]; then
-      echo "$file (it cannot be written: $file (not a regular file, which the write cannot replace))"
+  while (( $# )); do
+    if (( $# < 2 )) || [[ $1 == --key-lane && $# == 2 ]]; then
+      echo "$1 (incomplete lock stack change)"
       return 0
+    fi
+    if [[ $1 == --key-lane ]]; then
+      file=$2 new=""
+      if pam_stack_wants_key_lane "$3" "$sudo_stack" "$polkit"; then
+        new=$pam_stack_key_lane_stack
+      elif (( $? == 2 )); then
+        echo "$file (cannot decide the key lane from $sudo_stack and $polkit)"
+        return 0
+      fi
+      shift 3
+    else
+      file=$1 new=$2
+      shift 2
     fi
     if ! entry=$(pam_stack_entry "$file"); then
-      echo "$file (it cannot be written: $file (its directory cannot be read))"
+      echo "$file (its directory cannot be read)"
       return 0
     fi
-    pam_stack_proposed[$entry]=$new
+    if [[ -z $new ]]; then
+      if [[ -e $file && ! -L $file && ! -f $file ]]; then
+        echo "$file (not a regular file or symlink, so it cannot be removed)"
+        return 0
+      fi
+      if [[ -e $file || -L $file || -n ${pam_stack_proposed[$entry]+x} ]]; then
+        unset 'pam_stack_proposed[$entry]' 'locks[$entry]'
+        pam_stack_removed[$entry]=1
+      fi
+    else
+      if [[ ( -e $file || -L $file ) && ! -f $file ]]; then
+        echo "$file (it cannot be written: $file (not a regular file, which the write cannot replace))"
+        return 0
+      fi
+      unset 'pam_stack_removed[$entry]'
+      pam_stack_proposed[$entry]=$new
+      locks[$entry]=$file
+    fi
   done
   for i in "${!stacks[@]}"; do
     file=${stacks[i]} mode=${modes[i]}
+    if pam_stack_proposed_at "$file"; then
+      if [[ ${pam_stack_proposed[$pam_stack_hit]} != "${expected[i]}" ]]; then
+        echo "$file (a later write would change the stack its link resolves to)"
+        return 0
+      fi
+    elif (( $? == 2 )); then
+      echo "$file (no such stack after its target is removed)"
+      return 0
+    fi
     if ! why=$(pam_stack_check "$file" 2>&1); then
       echo "$file (once both stacks are changed: $why)"
       return 0
@@ -1065,9 +1133,10 @@ pam_stack_pair_problem() {
       return 0
     fi
   done
-  for (( i = 0; i + 1 < ${#locks[@]}; i += 2 )); do
-    if problem=$(pam_stack_new_problem "${locks[i]}" "${locks[i + 1]}"); then
-      echo "${locks[i]} (it cannot be written: $problem)"
+  for entry in "${!locks[@]}"; do
+    file=${locks[$entry]}
+    if problem=$(pam_stack_new_problem "$file" "${pam_stack_proposed[$entry]}"); then
+      echo "$file (it cannot be written: $problem)"
       return 0
     fi
   done

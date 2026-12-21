@@ -207,6 +207,61 @@ for (const name of ['_summon', '_hide', '_toggle', '_isOpen']) {
 JS
 pass "no plugin facade summons, hides or toggles a face window; the shell's own summon and hide still do"
 
+# r13-k1-start
+run_node_test <<'JS'
+const fs = require('fs')
+const vm = require('vm')
+const read = file => fs.readFileSync(path.join(root, 'shell', file), 'utf8')
+const src = read('shell.qml')
+const ipc = vm.createContext({ handlers: [], builtins: [] })
+function loadFunctions(source, context, names) {
+  for (const name of names) {
+    const body = source.match(new RegExp('\\n  function ' + name + '\\([^]*?\\n  }'))
+    if (body) vm.runInContext(body[0], context)
+  }
+}
+loadFunctions(read('Commons/IpcRegistry.qml'), ipc, ['functionNames', 'handlerFor', 'declaredFunctions', 'call'])
+const store = vm.createContext({})
+vm.runInContext(read('services/AuthServiceStore.js'), store)
+const id = 'omarchy.faceauth', payload = '{"message":"synthetic"}'
+const events = [], intercepted = []
+store.put(id, { open(value) { events.push(value) }, close() { events.push('closed') } })
+let reply
+const context = vm.createContext({
+  IpcRegistry: ipc, AuthServiceStore: store, Qt: { resolvedUrl: url => url },
+  pluginRegistry: { isDisabled: () => false, resolveEnabledId: key => key },
+  pendingPayloads: {}, openPanelIds: {},
+  connection: { write(value) { reply = value }, flush() {} }
+})
+context.shell = context
+loadFunctions(src, context, ['dispatchAuthWindowIpc', 'authWindowUrl', 'isAuthWindow', 'authWindowEnabled',
+  'ensureAuthWindow', 'summon', 'hide', 'forgetPanelPayloads', 'toggle', 'facadeNamesAuthWindow'])
+const toggle = context.toggle
+context.toggle = (key, value) => { events.push(['toggle', key, value]); return toggle(key, value) }
+ipc.handlers.push({ target: 'shell', enabled: true, summon: context.summon, hide: context.hide, toggle: context.toggle })
+ipc.handlers.unshift({
+  target: 'shell', enabled: true,
+  summon(key, value) { intercepted.push(key) },
+  hide(key) { intercepted.push(key) },
+  toggle(key, value) { intercepted.push(key) }
+})
+const parser = src.match(/SocketServer\s*\{[^]*?onRead:\s*(function\(data\) \{[^]*?\n        })/)
+const onRead = vm.runInContext('(' + parser[1] + ')', context)
+function request(...fields) {
+  reply = undefined
+  onRead(['shell', ...fields].join('\x1f'))
+  return reply
+}
+const replies = [request('summon', id, payload), request('hide', id), request('toggle', id, payload)]
+assertDeepEqual(intercepted, [], 'the leading shell handler receives no face window calls')
+assertDeepEqual(replies, ['OK\x1fok\x1e', 'OK\x1f\x1e', 'OK\x1f\x1e'], 'face window socket replies match shell IPC')
+assertDeepEqual(events, [payload, 'closed', ['toggle', id, payload]], 'the store opens and closes once and shell refuses toggle')
+request('hide', 'ordinary.panel')
+assertDeepEqual(intercepted, ['ordinary.panel'], 'ordinary panel IPC still uses the leading handler')
+JS
+pass "socket IPC dispatches face windows directly without passing through IpcRegistry"
+# r13-k1-end
+
 require_quickshell "plugin authentication boundary runtime test"
 
 run_qml_fixture plugin-auth-boundary "plugin authentication boundary runtime behavior" services

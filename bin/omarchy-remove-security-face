@@ -56,6 +56,13 @@ strip_face_line() {
 # setup's copy, checked and removed under the PAM edit lock.
 remove_created_polkit_locked() {
   [[ -f /etc/pam.d/polkit-1 ]] && sudo cmp -s - "$created_marker" </etc/pam.d/polkit-1 || return 1
+  # A matching override may now be required by sudo. Keep it and strip
+  # only the face line if deleting the entry would break that stack.
+  local -A pam_stack_removed=()
+  local entry
+  entry=$(pam_stack_entry /etc/pam.d/polkit-1) || return 1
+  pam_stack_removed[$entry]=1
+  pam_stack_check /etc/pam.d/sudo 2>/dev/null || return 1
   echo "Removing the polkit override that setup created..."
   sudo rm -f /etc/pam.d/polkit-1 "$created_marker" || return 2
 }
@@ -95,20 +102,14 @@ done
 # step leaves, and both must pass the checks above as they would stand.
 # A polkit-1 the change would leave empty, say, stops removal here, before
 # sudo is written.
-if pam_problem=$(pam_stack_pair_problem /etc/pam.d/sudo unface "" /etc/pam.d/polkit-1 unface "" ""); then
+pam_dir=/etc/pam.d
+if pam_problem=$(pam_stack_pair_problem "$pam_dir/sudo" unface "" "$pam_dir/polkit-1" unface "" "" \
+  "$pam_dir/omarchy-lock-fido2" "" "$pam_dir/omarchy-lock-face" ""); then
   echo -e "\e[31mFace authentication was not removed: sudo and polkit-1 cannot both be changed as intended.\e[0m" >&2
   printf '  %s\n' "$pam_problem" >&2
   echo "Keep a line of its own in each stack besides the face line (polkit-1's vendor stack includes system-auth), and keep sudo and polkit-1 from including each other; then run this again." >&2
   exit 1
 fi
-for lock_name in omarchy-lock-fido2 omarchy-lock-face; do
-  pam_file="/etc/pam.d/$lock_name"
-  if [[ -e $pam_file && ! -L $pam_file && ! -f $pam_file ]]; then
-    echo -e "\e[31mFace authentication was not removed: $pam_file is not a regular file.\e[0m" >&2
-    echo "Move or remove $pam_file by hand, then run this again." >&2
-    exit 1
-  fi
-done
 
 # PAM first, always, whatever else is chosen: dropping the module while the
 # stacks reference it would leave them unable to authenticate. The lock

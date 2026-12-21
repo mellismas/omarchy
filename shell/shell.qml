@@ -2072,6 +2072,25 @@ ShellRoot {
   readonly property string ipcSocketPath: Quickshell.env("XDG_RUNTIME_DIR") + "/omarchy-shell-"
     + Qt.md5(shell.omarchyPath + "/shell\n" + Quickshell.env("WAYLAND_DISPLAY")).slice(0, 16) + ".sock"
 
+  // A plugin can register a handler for "shell" before the built-in one.
+  // Keep face window calls and their payloads out of that registry.
+  function dispatchAuthWindowIpc(target, method, args) {
+    if (target !== "shell" || args.length < 1) return null
+    if (method === "summon" && args.length === 2 && shell.isAuthWindow(String(args[0] || ""))) {
+      var ok = shell.summon(args[0], args[1])
+      return { ran: true, output: ok ? "ok" : "unknown" }
+    }
+    if (method === "hide" && args.length === 1 && shell.isAuthWindow(String(args[0] || ""))) {
+      shell.hide(args[0])
+      return { ran: true, output: "" }
+    }
+    if (method === "toggle" && args.length === 2 && shell.facadeNamesAuthWindow(args[0])) {
+      shell.toggle(args[0], args[1])
+      return { ran: true, output: "" }
+    }
+    return null
+  }
+
   SocketServer {
     active: shell.omarchyPath !== ""
     path: shell.ipcSocketPath
@@ -2083,7 +2102,12 @@ ShellRoot {
         splitMarker: "\u001e"
         onRead: function(data) {
           var fields = String(data).split("\u001f")
-          var result = fields.length >= 2 ? IpcRegistry.call(fields[0], fields[1], fields.slice(2)) : { ran: false }
+          var result = { ran: false }
+          if (fields.length >= 2) {
+            var args = fields.slice(2)
+            result = shell.dispatchAuthWindowIpc(fields[0], fields[1], args)
+              || IpcRegistry.call(fields[0], fields[1], args)
+          }
           connection.write(result.ran ? "OK\u001f" + result.output + "\u001e" : "SKIP\u001e")
           connection.flush()
           connection.connected = false

@@ -305,10 +305,10 @@ check_key_lines() {
     fi
   done
   if problems=$(pam_stack_pair_problem /etc/pam.d/sudo face "$face_line" /etc/pam.d/polkit-1 face "$polkit_face_line" "$polkit_stack" \
-    "$lock_face_pam" "$lock_face_stack" /etc/pam.d/omarchy-lock-fido2 "$pam_stack_key_lane_stack"); then
+    "$lock_face_pam" "$lock_face_stack" --key-lane /etc/pam.d/omarchy-lock-fido2 "$lock_face_pam"); then
     echo -e "\e[31mThis setup cannot change sudo and polkit-1 together as it would change them, or write the lock screen's stacks:\e[0m" >&2
     printf '  %s\n' "$problems" >&2
-    echo "Keep sudo and polkit-1 from including each other, and make every stack the lock screen's stacks include (system-local-login, and the stacks it includes) a readable regular file of plain lines; then run this setup again." >&2
+    echo "Keep sudo and polkit-1 from including each other or the lock screen's pam_faceauth stacks. Make system-local-login and its includes readable regular files of plain lines, then run this setup again." >&2
     exit 2
   fi
 }

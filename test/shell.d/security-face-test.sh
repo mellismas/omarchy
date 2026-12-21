@@ -2750,3 +2750,95 @@ keep_pam=1 run_script "$remove" present ok match || fail "face removal cleans up
 rm -rf "$backups"; mkdir -p "$backups"
 printf 'auth include system-auth\n' >"$pamd/sudo"
 pass "face setup refuses sudo including a lock stack before side effects; face removal refuses directory lock stacks and removes a dangling lock-face symlink"
+
+# r13-face-start
+(
+  source "$omarchy_tree/install/helpers/pam-stack.sh"
+  d="$test_tmp/r13"
+  mkdir "$d"
+  printf 'auth required pam_unix.so\n' >"$d/polkit-1"
+  target=polkit-1
+  for (( i = 40; i > 0; i-- )); do
+    ln -s "$target" "$d/link$i"
+    target=link$i
+  done
+  [[ -f $d/link1 ]] || fail "the kernel follows all 40 links"
+  if reason=$(pam_stack_check_new "$d/polkit-1" 'account include link1' 2>&1); then
+    fail "a stack cannot include its own replacement through 40 links"
+  fi
+  [[ $reason == *"include loop"* ]] || fail "40 links reach the proposed stack" "$reason"
+  printf 'auth include link1\n' >"$d/sudo"
+  reason=$(pam_stack_pair_problem "$d/sudo" face "$r11_face_sudo" "$d/polkit-1" face "$r11_face_polkit" "") ||
+    fail "sudo sees the new polkit-1 through all 40 links"
+  [[ $reason == *"$d/sudo"* && $reason == *pam_faceauth* ]] || fail "the pair check sees the included face line" "$reason"
+
+  unlock='auth sufficient pam_faceauth.so key-unlock'
+  printf '%s\n%s\n' "$unlock" "$u2f_sudo" >"$d/sudo"
+  for mode in face fido2 unface unfido2; do
+    rc=0
+    reason=$(pam_stack_render "$d/sudo" "$mode" "$r11_face_sudo" 2>&1 >/dev/null) || rc=$?
+    (( rc == 3 )) && [[ $reason == *key-unlock* ]] || fail "$mode refuses key-unlock in sudo" "rc=$rc $reason"
+  done
+  pam_stack_key_problem "$d/sudo" | grep -q key-unlock || fail "key policy flags a lock-only line"
+  if pam_stack_u2f_extras "$d/sudo" >/dev/null; then fail "key options reject a lock-only line"; fi
+  if pam_stack_landed unfido2 "" "$(<"$d/sudo")" "$unlock" "$d/sudo"; then fail "landed rejects a lock-only line"; fi
+  printf 'account required pam_unix.so\n' >"$d/system-local-login"
+  if reason=$(pam_stack_new_problem "$d/omarchy-lock-fido2" "$pam_stack_key_lane_stack"); then
+    fail "the lock lane itself accepts key-unlock" "$reason"
+  fi
+  if grep -E '^[[:space:]]*[^#]*\bawk[[:space:]]' "$helper" | grep -vE '^[[:space:]]*LC_ALL=C awk '; then
+    fail "every PAM awk invocation pins LC_ALL=C"
+  fi
+)
+pass "PAM follows 40 links and keeps key-unlock on the lock screen"
+
+r13_face_refused() {
+  local rc=0 before_sudo before_polkit
+  before_sudo=$(<"$pamd/sudo")
+  before_polkit=$(<"$pamd/polkit-1")
+  keep_pam=1 run_script "$1" present ok match || rc=$?
+  (( rc == $2 )) && [[ ! -s $calls && $(<"$pamd/sudo") == "$before_sudo" && $(<"$pamd/polkit-1") == "$before_polkit" ]] ||
+    fail "face preflight stops before changes ($3)" "rc=$rc $(cat "$out" "$calls")"
+  grep -qF "$4" "$out" || fail "face preflight explains $3" "$(cat "$out")"
+}
+for target in omarchy-lock-face polkit-1; do
+  rm -f "$pamd/sudo"
+  printf 'auth include system-auth\n' >"$pamd/polkit-1"
+  printf '%s\nauth include system-auth\n' "$r11_face_sudo" >"$pamd/$target"
+  ln -s "$target" "$pamd/sudo"
+  r13_face_refused "$setup" 2 "unchanged sudo points at $target" "$pamd/sudo"
+  [[ -L $pamd/sudo ]] || fail "sudo stays a link to $target"
+  rm -f "$pamd/sudo" "$pamd/omarchy-lock-face"
+done
+for service in sudo polkit-1; do
+  for lock_name in omarchy-lock-fido2 omarchy-lock-face; do
+    printf 'auth include system-auth\n' >"$pamd/sudo"
+    printf 'auth include system-auth\n' >"$pamd/polkit-1"
+    printf 'account required pam_unix.so\n' >"$pamd/$lock_name"
+    printf 'account include %s\n' "$lock_name" >>"$pamd/$service"
+    if [[ $lock_name == omarchy-lock-fido2 ]]; then
+      r13_face_refused "$setup" 2 "$service needs the key lane without FIDO2" "no such stack"
+    fi
+    r13_face_refused "$remove" 1 "$service needs $lock_name" "$pamd/$lock_name"
+    [[ -f $pamd/$lock_name ]] || fail "face preflight keeps $lock_name"
+    rm -f "$pamd/$lock_name"
+  done
+done
+printf 'auth sufficient pam_faceauth.so key-unlock\nauth include system-auth\n' >"$pamd/sudo"
+printf 'auth include system-auth\n' >"$pamd/polkit-1"
+r13_face_refused "$setup" 2 "key-unlock in sudo" key-unlock
+r13_face_refused "$remove" 1 "key-unlock in sudo" key-unlock
+pass "face changes refuse redirected service stacks, missing lock dependencies, and key-unlock in sudo"
+
+printf '%s\nauth include system-auth\naccount include %s/polkit-1\n' "$r11_face_sudo" "$pamd" >"$pamd/sudo"
+printf '%s\n' "$polkit_expected" >"$pamd/polkit-1"
+cp "$pamd/polkit-1" "$backups/polkit-1.created-by-faceauth"
+keep_pam=1 run_script "$remove" present ok match || fail "face removal keeps a required polkit stack" "$(cat "$out")"
+[[ ! -e $backups/polkit-1.created-by-faceauth && -f $pamd/polkit-1 ]] || fail "only the marker goes"
+! grep -q pam_faceauth "$pamd/sudo" "$pamd/polkit-1" || fail "both services lose face authentication"
+(
+  source "$omarchy_tree/install/helpers/pam-stack.sh"
+  pam_stack_check "$pamd/sudo" && pam_stack_check "$pamd/polkit-1"
+) || fail "both services still resolve"
+pass "face removal strips a matching polkit override that sudo still includes"
+# r13-face-end
