@@ -90,7 +90,7 @@ FaceAuthOverlay {
   function open(payloadJson) {
     root.session++
     var payload = {}
-    try { payload = JSON.parse(String(payloadJson || "{}")) } catch (e) { payload = {} }
+    try { payload = JSON.parse(String(payloadJson || "{}")) || {} } catch (e) { payload = {} }
     root.user = String(payload.user || Quickshell.env("USER") || "")
     root.step = String(payload.start || "welcome")
     root.message = Commons.I18n.t("faceEnroll.welcome")
@@ -192,6 +192,7 @@ FaceAuthOverlay {
       onRead: line => {
         var t = {}
         try { t = JSON.parse(String(line)) } catch (e) { return }
+        if (!t) return
         if (t.result) { root.message = String(t.message || t.result); return }
         root.step = String(t.step || "")
         root.zone = String(t.zone || "")

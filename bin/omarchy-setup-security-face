@@ -58,10 +58,10 @@ polkit_face_line='auth      [success=done auth_err=die default=ignore] pam_facea
 # goes through the daemon: on the card, on this line after a no at the card
 # or with no card, and on the lock screen, one at a time, and never for a
 # request nobody can see. The face line stays after any fingerprint line,
-# which the window cannot ask yet, and after a pam_u2f line setup did not
-# write, which stays where it is (the daemon then offers the key nowhere,
-# and faceauth doctor says why). Any order of setups ends fingerprint,
-# face, the key, then the password (install/helpers/pam-stack.sh).
+# which the window cannot ask yet. A stack with a pam_u2f line setup did
+# not write, or any other line or order it does not know, is refused and
+# left as it is. Any order of setups ends fingerprint, face, the key, then
+# the password (install/helpers/pam-stack.sh).
 #
 # A face line that is not exactly ours (a hand-edited stack, or one missing
 # `consent`) would approve on a plain look with no window at all, so it is

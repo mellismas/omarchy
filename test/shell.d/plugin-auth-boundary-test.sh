@@ -48,6 +48,12 @@ assert(
   !store.has('omarchy.lock') && store.isTrusted('omarchy.lock'),
   'authentication classification survives service teardown'
 )
+// Regression (round 15, 15-SN-1): a call that threw was not made, so
+// whoever asked is not told it was.
+store.console = { warn() {} }
+store.put('omarchy.faceauth', { open(value) { if (value === 'bad') throw new Error('synthetic') }, destroy() {} })
+assert(store.call('omarchy.faceauth', 'open', 'bad', true) === false, 'a call that threw answers false')
+assert(store.call('omarchy.faceauth', 'open', 'good', true) === true, 'and one that did not answers true')
 JS
 
 qml_matches "$shell_qml" 'inst\.shell *= *shell\.pluginShellFor\( *manifest *\)' ||
@@ -166,7 +172,7 @@ const context = vm.createContext({
   Qt: { resolvedUrl: u => u, createComponent() { return { status: 1, createObject() { return { open() { opened++ }, close() { closed++ }, destroy() {} } }, destroy() {} } } },
   shellConfig: {}, pluginRegistry: registry, _pluginBarEntryShellApis: {},
   pluginShellApiComponent: { createObject(parent, props) {
-    return { summon: (id, p) => props._summon(id, p), hide: id => props._hide(id), toggle: (id, p) => props._toggle(id, p), isOpen: id => props._isOpen(id) }
+    return { props, summon: (id, p) => props._summon(id, p), hide: id => props._hide(id), toggle: (id, p) => props._toggle(id, p), isOpen: id => props._isOpen(id) }
   } },
   pluginReloading: false, startupDeferring: false, deferredStartupTimer: { running: false },
   openPanelIds: {}, pendingPayloads: {}
@@ -202,7 +208,7 @@ assert(context.hide('omarchy.faceauth') === true && closed === 1, 'and its own h
 // Regression (round 14, K-1): an id is whatever a plugin passes, an object
 // included, and one whose text changes from read to read must not pass the
 // check as one id and be summoned as another. Each callback reads it once.
-for (const name of ['createScopedPluginShell', 'pluginOwnsTarget']) {
+for (const name of ['createScopedPluginShell', 'pluginOwnsTarget', 'pluginServiceFor']) {
   const body = fn(name)
   if (!body) fail('shell.qml has ' + name)
   vm.runInContext(body, context)
@@ -241,6 +247,74 @@ for (const name of ['_summon', '_hide', '_toggle', '_isOpen']) {
   assert(new RegExp(name + ': function\\(requestedId(, payloadJson)?\\) \\{\\s*requestedId = String\\(requestedId \\|\\| ""\\)\\s*if \\(shell\\.facadeNamesAuthWindow\\(requestedId\\)\\) return false').test(scoped),
     'the scoped facade\'s ' + name + ' refuses a face window first')
 }
+
+// Regression (round 15, K-1): the shell's own functions read the id once
+// too. A replacement bar names the panel a shortcut or `togglePanelAt`
+// toggles, and what it answers is a plugin's.
+const panelIdAt = fn('panelIdAt')
+if (panelIdAt) vm.runInContext(panelIdAt, context)
+vm.runInContext(fn('runShortcut'), context)
+vm.runInContext(src.match(/\n    function togglePanelAt\([^]*?\n    }/)[0].replace(/: string/g, ''), context)
+const changing = (id, own, first = 'evil.bar') => {
+  const value = { reads: 0, toString() { return value.reads++ < own ? first : id } }
+  return value
+}
+const faceIds = ['omarchy.faceauth', 'omarchy.faceauth.enrol']
+const routes = {
+  shortcut: id => { context.bar = { panelWidgetIdAt: () => id }; context.runShortcut({ kind: 'panelAt', target: 'right:1' }) },
+  togglePanelAt: id => { context.bar = { panelWidgetIdAt: () => id }; context.togglePanelAt('right', '1') },
+  toggle: id => context.toggle(id, payload),
+  summon: id => context.summon(id, payload),
+  hide: id => context.hide(id)
+}
+const wrong = []
+for (const route of Object.keys(routes)) {
+  for (const id of faceIds) {
+    for (let own = 1; own <= 8; own++) {
+      opened = closed = 0
+      context.openPanelIds = {}
+      context.pendingPayloads = {}
+      const value = changing(id, own)
+      routes[route](value)
+      if (opened || closed || id in context.openPanelIds || id in context.pendingPayloads || value.reads !== 1)
+        wrong.push([route, id, own, 'opened ' + opened, 'closed ' + closed, 'reads ' + value.reads].join(' '))
+    }
+  }
+}
+assert(wrong.length === 0, 'an id that changes between reads reaches no face window through the shell\'s own routes, each reading it once', JSON.stringify(wrong))
+context.bar = { panelWidgetIdAt: () => 'evil.bar' }
+context.openPanelIds = {}
+assert(context.togglePanelAt('right', '1') === 'evil.bar' && context.openPanelIds['evil.bar'] === true, 'a bar\'s own panel still toggles by its place')
+context.bar = { panelWidgetIdAt: () => null }
+assert(context.togglePanelAt('right', '9') === 'unknown', 'and a place with no panel is unknown')
+// The service and settings callbacks of a facade, the same way: a service
+// is a plugin's own or none, and settings go to the entry that was checked.
+context.serviceFor = id => ({ service: id })
+context.updateEntryInline = (id, settings) => { written.push(String(id)); return true }
+context.pluginHasBarCapabilities = () => true
+context.pluginFirstPartyServiceFor = () => null
+context.sessionLocked = false
+context.Qt.binding = f => f
+context.barEntryConfigured = id => String(id) === 'other.widget'
+const written = []
+const own = context.createScopedPluginShell(registry.installedPlugins['evil.bar'], 'evil.bar:own', true, false)
+const bar = context.createScopedPluginShell(registry.installedPlugins['evil.bar'], 'evil.bar:bar', false, true)
+const leaked = []
+for (let n = 1; n <= 8; n++) {
+  for (const call of ['_serviceLookup', '_firstPartyServiceLookup']) {
+    const value = changing('omarchy.lock', n)
+    const got = own.props[call](value)
+    if (value.reads !== 1 || !got || got.service !== 'evil.bar') leaked.push([call, n, value.reads, JSON.stringify(got)].join(' '))
+  }
+  for (const [api, first] of [[own, 'evil.bar'], [bar, 'evil.bar'], [bar, 'other.widget']]) {
+    const value = changing('omarchy.lock', n, first)
+    written.length = 0
+    api.props._updateSettings(value, {})
+    if (value.reads !== 1 || written.join() !== first) leaked.push(['_updateSettings', first, n, value.reads, written.join()].join(' '))
+  }
+}
+assert(leaked.length === 0, 'a facade\'s service and settings callbacks read the id once and act on the one they checked', JSON.stringify(leaked))
+assert(own.props._serviceLookup('omarchy.lock') === null && own.props._serviceLookup('evil.bar').service === 'evil.bar', 'a plugin still reaches its own service and no other')
 JS
 pass "no plugin facade summons, hides or toggles a face window; the shell's own summon and hide still do"
 

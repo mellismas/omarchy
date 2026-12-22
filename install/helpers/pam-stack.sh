@@ -93,8 +93,9 @@ pam_stack_u2f_line() {
 # without Omarchy's lid gate right above it), pam_faceauth lines with a
 # control setup writes (whatever their words, since every edit that touches
 # one takes it out or keeps it whole) and key lines in our form (the modes
-# below deal with a second one); then `auth include system-auth`, once and
-# last; and the account, password and session lines stock sudo and polkit-1
+# below deal with a second one), but no face line above the fingerprint
+# line, an order nothing here writes; then `auth include system-auth`, once
+# and last; and the account, password and session lines stock sudo and polkit-1
 # have. Words are compared exactly, the space between them not at all.
 pam_stack_awk_lib='
 function act(l) { sub(/#.*/, "", l); return l }
@@ -212,8 +213,8 @@ function problems(n, line, out,   i, keys, m) {
 function norm(l,   w, n, k, s) { n = wds(l, w); s = ""; for (k = 1; k <= n; k++) s = s (k > 1 ? " " : "") w[k]; return s }
 function our_face(s) { return s ~ /^auth (sufficient|\[success=done (auth_err=die|authinfo_unavail=1) default=ignore\]) pam_faceauth\.so( |$)/ }
 function odd(line, i) { return line[i] " (line " i " is not one stock Arch or Omarchy writes there, so this file is not edited)" }
-function strange(n, line,   i, s, gate, prints, incs) {
-  gate = 0; prints = 0; incs = 0
+function strange(n, line,   i, s, gate, prints, faces, incs) {
+  gate = 0; prints = 0; faces = 0; incs = 0
   for (i = 1; i <= n; i++) {
     s = norm(line[i])
     if (s == "") continue
@@ -222,8 +223,9 @@ function strange(n, line,   i, s, gate, prints, incs) {
     if (incs) return odd(line, i)
     if (s == "auth include system-auth") incs = 1
     else if (s == "auth [success=1 default=ignore] pam_exec.so quiet /usr/bin/omarchy-hw-laptop-closed") gate = i
-    else if (s == "auth sufficient pam_fprintd.so") { if (prints++) return odd(line, i); gate = 0 }
-    else if (!(is_face(line[i]) && our_face(s)) && key_opts(line[i]) == "-") return odd(line, i)
+    else if (s == "auth sufficient pam_fprintd.so") { if (prints++ || faces) return odd(line, i); gate = 0 }
+    else if (is_face(line[i]) && our_face(s)) faces++
+    else if (key_opts(line[i]) == "-") return odd(line, i)
   }
   if (gate) return odd(line, gate)
   return incs ? "" : "no `auth include system-auth` line, which stock Arch and Omarchy always have, so this file is not edited"

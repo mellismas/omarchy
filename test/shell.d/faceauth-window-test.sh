@@ -331,6 +331,15 @@ assert(close && /if \(root\.pending\) root\.answer\(\["--dismiss"\], ""\)/.test(
   show('C', 'scanning')
   assert(card.opened && card.token === 'C', 'and the request after it is still shown')
 
+  // Regression (round 15, 15-SN-1): a payload that is JSON but not an
+  // object reads as an empty one, as text that is not JSON does. While a
+  // request is pending it carries no token, so it changes nothing.
+  for (const odd of ['null', 'false', '0', '""', '[]', '7', 'not json']) {
+    let threw = null
+    try { card.open(odd) } catch (e) { threw = String(e) }
+    assert(threw === null && card.opened && card.token === 'C' && card.state === 'scanning', 'the payload ' + odd + ' leaves a pending card as it is', JSON.stringify({ threw, token: card.token, state: card.state }))
+  }
+
   // Expiry is not a close: the daemon's next re-send of a live request
   // brings its card back.
   card.expire()

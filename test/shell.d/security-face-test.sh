@@ -2317,8 +2317,8 @@ pass "the lock screen's stacks are checked with system-local-login before anythi
 # substacks sudo (sudo would hold the face line), or a sudo that includes
 # polkit-1 (polkit-1 would), stops setup with 2 and nothing installed,
 # enrolled or written. Removal does the same: a polkit-1 holding only the
-# face line, which the removal would leave empty, stops it with 1 before
-# sudo is written.
+# face line, a stack with no password line, stops it with 1 before sudo is
+# written.
 r11_face_sudo='auth      sufficient pam_faceauth.so socket=/run/faceauth/sock consent'
 r11_face_polkit='auth      [success=done auth_err=die default=ignore] pam_faceauth.so socket=/run/faceauth/sock consent'
 cp "$SHELL_TEST_DIR/pam-stack/system-local-login" "$SHELL_TEST_DIR/pam-stack/system-login" "$pamd/"
@@ -2351,10 +2351,10 @@ printf '%s\n' "$r11_face_polkit" >"$pamd/polkit-1"
 rm -f "$pamd/omarchy-lock-fido2"
 before_sudo=$(cat "$pamd/sudo"); before_polkit=$(cat "$pamd/polkit-1")
 rc=0; keep_pam=1 TEST_PKG=present run_script "$remove" present ok match --keep-templates || rc=$?
-(( rc == 1 )) || fail "face removal stops with 1 when the removal would leave polkit-1 empty" "rc=$rc $(cat "$out")"
+(( rc == 1 )) || fail "face removal stops with 1 when polkit-1 holds only the face line" "rc=$rc $(cat "$out")"
 [[ $(cat "$pamd/sudo") == "$before_sudo" && $(cat "$pamd/polkit-1") == "$before_polkit" ]] || fail "face removal writes neither stack" "$(cat "$pamd/sudo" "$pamd/polkit-1")"
-! grep -q $'omarchy-pkg-drop\\|^sudo\trm\\|^sudo\tinstall\\|^sudo\tmktemp\\|omarchy-restart-hyprctl' "$calls" || fail "face removal changes nothing at all when polkit-1 would be left empty" "$(cat "$calls")"
-grep -qF "$pamd/polkit-1" "$out" || fail "face removal names polkit-1" "$(cat "$out")"
+! grep -q $'omarchy-pkg-drop\\|^sudo\trm\\|^sudo\tinstall\\|^sudo\tmktemp\\|omarchy-restart-hyprctl' "$calls" || fail "face removal changes nothing at all when polkit-1 holds only the face line" "$(cat "$calls")"
+grep -qF "$pamd/polkit-1" "$out" && grep -qF 'no `auth include system-auth` line' "$out" || fail "face removal names polkit-1 and what it lacks" "$(cat "$out")"
 rm -f "$pamd/polkit-1" "$pamd/omarchy-lock-face"
 rm -rf "$backups"; mkdir -p "$backups"
 printf 'auth include system-auth\n' >"$pamd/sudo"
@@ -2386,9 +2386,10 @@ pass "face setup and removal make their change to sudo and polkit-1 as a pair be
   reset; cp "$SHELL_TEST_DIR/pam-stack/polkit-1" "$d/polkit-1"; pair 1 "Arch's stacks"
   reset; printf 'auth include sudo\n' >"$d/polkit-1"; pair 0 "polkit-1 includes sudo"
   [[ $problem == "$d/polkit-1 "* && $problem == *pam_faceauth* ]] || bad+="polkit-1 includes sudo is named as '$problem'; "
-  reset; printf 'auth include %s\n' "$d/sudo" >"$d/polkit-1"; pair 0 "polkit-1 includes sudo by its absolute path"
-  reset; ln -s sudo "$d/alias"; printf 'auth substack alias\n' >"$d/polkit-1"; pair 0 "polkit-1 substacks a link to sudo"
-  reset; mkdir "$d/sub"; ln -s .. "$d/sub/up"; printf 'auth include %s\n' "$d/sub/up/sudo" >"$d/polkit-1"; pair 0 "polkit-1 includes sudo through a linked directory"; rm -rf "$d/sub"
+  # These hold their face line already, so the include alone stops them.
+  reset; printf '%s\nauth include %s\n' "$pface" "$d/sudo" >"$d/polkit-1"; pair 0 "polkit-1 includes sudo by its absolute path"
+  reset; ln -s sudo "$d/alias"; printf '%s\nauth substack alias\n' "$pface" >"$d/polkit-1"; pair 0 "polkit-1 substacks a link to sudo"
+  reset; mkdir "$d/sub"; ln -s .. "$d/sub/up"; printf '%s\nauth include %s\n' "$pface" "$d/sub/up/sudo" >"$d/polkit-1"; pair 0 "polkit-1 includes sudo through a linked directory"; rm -rf "$d/sub"
   reset; ln "$d/sudo" "$d/old"; printf '%s\nauth include old\n' "$pface" >"$d/polkit-1"; pair 1 "polkit-1 includes a hard link to the old sudo, which the write leaves as it was"
   reset; ln -s sudo "$d/polkit-1"; pair 1 "polkit-1 a link to sudo (setup writes sudo, then polkit-1 over the link)"
   reset; cp "$SHELL_TEST_DIR/pam-stack/polkit-1" "$d/polkit-1"; printf '%s\nauth include polkit-1\n' "$face" >"$d/sudo"; pair 0 "sudo includes polkit-1"
@@ -2562,9 +2563,10 @@ pass "a lock screen stack is checked as the stack it will become: a stack it wou
   reset() { rm -rf "$d/polkit-1" "$d/alias" "$d/old" "$d/dirlink"; cp "$SHELL_TEST_DIR/pam-stack/sudo" "$d/sudo"; }
   reset; printf 'auth include /%s//sudo\n' "$d" >"$d/polkit-1"; pair 0 "polkit-1 includes sudo by a leading and a doubled /"
   [[ $problem == "$d/polkit-1 "* && $problem == *pam_faceauth* ]] || bad+="the leading // is named as '$problem'; "
-  reset; printf 'auth substack /%s/sudo\n' "$d" >"$d/polkit-1"; pair 0 "polkit-1 substacks sudo by a leading //"
-  reset; ln -s "/$d/sudo" "$d/alias"; printf 'auth include alias\n' >"$d/polkit-1"; pair 0 "polkit-1 includes a link to sudo whose target starts with //"
-  reset; ln -s "/$d" "$d/dirlink"; printf 'auth include %s/dirlink/sudo\n' "$d" >"$d/polkit-1"; pair 0 "polkit-1 includes sudo through a linked directory whose target starts with //"
+  # These hold their face line already, so the include alone stops them.
+  reset; printf '%s\nauth substack /%s/sudo\n' "$pface" "$d" >"$d/polkit-1"; pair 0 "polkit-1 substacks sudo by a leading //"
+  reset; ln -s "/$d/sudo" "$d/alias"; printf '%s\nauth include alias\n' "$pface" >"$d/polkit-1"; pair 0 "polkit-1 includes a link to sudo whose target starts with //"
+  reset; ln -s "/$d" "$d/dirlink"; printf '%s\nauth include %s/dirlink/sudo\n' "$pface" "$d" >"$d/polkit-1"; pair 0 "polkit-1 includes sudo through a linked directory whose target starts with //"
   reset; cp "$SHELL_TEST_DIR/pam-stack/polkit-1" "$d/polkit-1"; printf '%s\nauth include /%s/polkit-1\n' "$face" "$d" >"$d/sudo"; pair 0 "sudo includes polkit-1 by a leading //"
   [[ $problem == "$d/sudo "* && $problem == *'once both stacks are changed'* ]] || bad+="sudo including //polkit-1 is named as '$problem'; "
   reset; ln "$d/sudo" "$d/old"; printf '%s\nauth include /%s//old\n' "$pface" "$d" >"$d/polkit-1"; pair 1 "polkit-1 includes a hard link to the old sudo by a leading //, which the write leaves as it was"
@@ -3027,3 +3029,48 @@ printf 'auth include system-auth\n' >"$pamd/sudo"
 rm -f "$pamd/polkit-1"
 pass "face setup and removal change only stacks whose every line they know, and name the first line they do not"
 # r15-face-end
+
+# r16-face-start
+# Regression (round 15, 15-SX-1): a face line above the fingerprint line is
+# an order neither Arch nor Omarchy writes, so an edit that would change
+# the file fails (status 3) with the fingerprint line named, whichever form
+# the face line has and with or without the lid gate; one that would change
+# nothing says nothing.
+(
+  source "$omarchy_tree/install/helpers/pam-stack.sh"
+  d="$test_tmp/r16"
+  mkdir "$d"
+  cp "$SHELL_TEST_DIR/pam-stack/system-auth" "$d/system-auth"
+  bad=""
+  stock='auth include system-auth'
+  gate='auth [success=1 default=ignore] pam_exec.so quiet /usr/bin/omarchy-hw-laptop-closed'
+  print='auth sufficient pam_fprintd.so'
+  jumped='auth [success=done authinfo_unavail=1 default=ignore] pam_faceauth.so socket=/run/faceauth/sock consent'
+  for mine in "$r11_face_sudo" "$r11_face_polkit" "$jumped"; do
+    for finger in "$print" "$gate"$'\n'"$print"; do
+      for key in "" "$fb"; do
+        old="$mine${key:+$'\n'$key}"$'\n'"$finger"$'\n'"$stock"
+        at=$(( $(wc -l <<<"$old") - 1 ))
+        printf '%s\n' "$old" >"$d/sudo"
+        for mode in face fido2 unface unfido2; do
+          rc=0; why=$(pam_stack_render "$d/sudo" "$mode" "$r11_face_sudo" 2>&1) || rc=$?
+          if [[ $mode$key == unfido2 || $mode$key == "fido2$fb" ]] && [[ $mine != "$jumped" ]]; then
+            (( rc == 0 )) && [[ $why == "$old" ]] || bad+="$mode does not leave '$old' alone: rc=$rc $why; "
+          else
+            (( rc == 3 )) && [[ $why == *"$print (line $at "* ]] || bad+="$mode on '$old': rc=$rc $why; "
+          fi
+        done
+        ! pam_stack_landed unface "" "$old" "$finger"$'\n'"$stock" "$d/sudo" || bad+="landed takes '$old'; "
+      done
+    done
+  done
+  [[ -z $bad ]] || fail "an edit refuses a face line above the fingerprint line" "$bad"
+)
+printf '%s\nauth sufficient pam_fprintd.so\nauth include system-auth\n' "$r11_face_sudo" >"$pamd/sudo"
+printf 'auth include system-auth\n' >"$pamd/polkit-1"
+r13_face_refused "$remove" 1 "a face line above the fingerprint line" 'auth sufficient pam_fprintd.so (line 2 '
+r13_face_refused "$setup" 2 "a face line above the fingerprint line" 'auth sufficient pam_fprintd.so (line 2 '
+printf 'auth include system-auth\n' >"$pamd/sudo"
+rm -f "$pamd/polkit-1"
+pass "face setup and removal leave a file with the face line above the fingerprint line as it is, and name the line"
+# r16-face-end

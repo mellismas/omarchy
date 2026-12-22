@@ -27,9 +27,9 @@ function put(id, service) {
 
 // Call METHOD(ARG) on the service ID. A service not put yet gets the call
 // once it is, when QUEUE is true; only the newest pendingLimit calls are
-// held. Returns whether the call was made or held, and never the service or
-// what it returned, so a caller holds nothing of a credential-bearing
-// service.
+// held. Returns whether the call was made or held, false for one that threw,
+// and never the service or what it returned, so a caller holds nothing of a
+// credential-bearing service.
 function call(id, method, arg, queue) {
   var key = String(id || "")
   var name = String(method || "")
@@ -40,6 +40,7 @@ function call(id, method, arg, queue) {
       service[name](arg)
     } catch (e) {
       console.warn("authentication service " + key + " " + name + "() threw:", e)
+      return false
     }
     return true
   }

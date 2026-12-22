@@ -72,7 +72,7 @@ FaceAuthOverlay {
 
   function open(payloadJson) {
     var payload = {}
-    try { payload = JSON.parse(String(payloadJson || "{}")) } catch (e) { payload = {} }
+    try { payload = JSON.parse(String(payloadJson || "{}")) || {} } catch (e) { payload = {} }
     var token = String(payload.token || "")
     // A request whose card was closed is over (close()).
     if (token.length > 0 && token === root.closedToken) return

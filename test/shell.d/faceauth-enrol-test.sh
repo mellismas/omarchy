@@ -53,6 +53,35 @@ assert(/if \(root\.step === "done" \|\| root\.step === "failed"\) doneTimer\.res
 assert(/onTriggered: root\.close\(\)/.test(qml), 'the timer closes it')
 assert(/else if \(root\.streamed\) \{[\s\S]*?if \(!doneTimer\.running\) root\.close\(\)/.test(qml), 'the stream closing closes the window unless a final tick already started the timer')
 assert(/root\.streamed = false\n\s*watch\.connected = false\n\s*watch\.connected = true/.test(qml), 'reopening resets the stream flag before the socket is re-armed')
+
+// Regression (round 15, 15-SN-1): a payload that is JSON but not an object
+// opens the walk-through as an empty one does, and a stream line that is
+// JSON null is passed by, as one that is not JSON is.
+const openBody = (qml.match(/\n  function open\(payloadJson\) \{([\s\S]*?)\n  \}/) || [])[1]
+const lineBody = (qml.match(/onRead: line => \{([\s\S]*?)\n      \}/) || [])[1]
+assert(openBody && lineBody, 'the window has open() and reads the stream line by line')
+const timer = { restart() {}, stop() {} }
+const opened = (payload) => {
+  const root = { session: 1 }
+  new Function('root', 'payloadJson', 'Quickshell', 'Commons', 'doneTimer', 'connectTimer', 'watch', openBody)(
+    root, payload, { env: () => 'someone' }, { I18n: { t: (key) => key } }, timer, timer, {})
+  return JSON.stringify(root)
+}
+for (const odd of ['null', 'false', '0', '""', '[]', '7', 'not json']) {
+  let got = ''
+  try { got = opened(odd) } catch (e) { got = String(e) }
+  assert(got === opened('{}'), 'the payload ' + odd + ' opens the window as an empty one does', got)
+}
+const readLine = (root, line) => new Function('root', 'line', 'doneTimer', lineBody)(root, line, timer)
+for (const odd of ['null', 'not json']) {
+  const root = { step: 'path' }
+  let threw = null
+  try { readLine(root, odd) } catch (e) { threw = String(e) }
+  assert(threw === null && JSON.stringify(root) === '{"step":"path"}', 'the stream line ' + odd + ' changes nothing', JSON.stringify({ threw, root }))
+}
+const read = {}
+readLine(read, '{"step":"hold","taken":2}')
+assert(read.step === 'hold' && read.taken === 2, 'and a tick still moves the window')
 JS
 
 # Regression (round 8, K-5 and 8-X-17), run offscreen on Enrol.qml's own

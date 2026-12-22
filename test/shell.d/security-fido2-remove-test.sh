@@ -457,8 +457,8 @@ pass "--disable checks both stacks in full before writing either, and stops with
 # polkit-1 as a pair before writing either: sudo's render and landed
 # check, then polkit-1's, read against the sudo the first step leaves.
 # With sudo holding our FIDO2 line and an include, and polkit-1 holding
-# only our FIDO2 line (the removal would leave it empty, which the landed
-# check refuses), it stops with 1 and writes nothing: not sudo, no key
+# only our FIDO2 line (a stack with no password line, which these edits do
+# not know), it stops with 1 and writes nothing: not sudo, no key
 # file removed, no package dropped.
 rm -rf "$authdir"
 mkdir -p "$authdir"
@@ -471,11 +471,11 @@ rc=0
 TEST_AUTHDIR="$authdir" TEST_LOCK_PAM="$lock_pam" TEST_PAMD="$pamd" TEST_LOG="$calls" \
   OMARCHY_PATH="$omarchy_tree" XDG_RUNTIME_DIR="$test_tmp" PATH="$stub_bin:$ROOT/bin:$PATH" \
   bash "$remove_copy" --disable </dev/null >"$test_tmp/r11.out" 2>&1 || rc=$?
-(( rc == 1 )) || fail "--disable stops with 1 when the removal would leave polkit-1 empty" "rc=$rc $(cat "$test_tmp/r11.out")"
-grep -qF "$pamd/polkit-1" "$test_tmp/r11.out" || fail "--disable names polkit-1" "$(cat "$test_tmp/r11.out")"
+(( rc == 1 )) || fail "--disable stops with 1 when polkit-1 holds only the FIDO2 line" "rc=$rc $(cat "$test_tmp/r11.out")"
+grep -qF "$pamd/polkit-1" "$test_tmp/r11.out" && grep -qF 'no `auth include system-auth` line' "$test_tmp/r11.out" || fail "--disable names polkit-1 and what it lacks" "$(cat "$test_tmp/r11.out")"
 [[ $(cat "$pamd/sudo") == "$before_sudo" && $(cat "$pamd/polkit-1") == "$before_polkit" && -f $authdir/fido2 ]] || fail "--disable writes neither stack and keeps the key file" "$(cat "$pamd/sudo" "$pamd/polkit-1")"
 [[ ! -s $calls ]] || fail "--disable runs nothing privileged and drops no package" "$(cat "$calls")"
-# With a line of its own beside the FIDO2 line, polkit-1 takes the removal.
+# With the password line below the FIDO2 line, polkit-1 takes the removal.
 printf 'auth      sufficient pam_u2f.so cue authfile=/etc/fido2/fido2\nauth include system-auth\n' >"$pamd/polkit-1"
 : >"$calls"
 rc=0
@@ -485,7 +485,7 @@ TEST_AUTHDIR="$authdir" TEST_LOCK_PAM="$lock_pam" TEST_PAMD="$pamd" TEST_LOG="$c
 (( rc == 0 )) && [[ $(cat "$pamd/sudo") == 'auth include system-auth' && $(cat "$pamd/polkit-1") == 'auth include system-auth' && ! -e $authdir ]] || fail "--disable goes ahead when polkit-1 keeps a line" "rc=$rc $(cat "$test_tmp/r11.out")"
 rm -f "$pamd/polkit-1"
 printf 'auth include system-auth\n' >"$pamd/sudo"
-pass "--disable makes its change to sudo and polkit-1 as a pair, and stops with nothing written when polkit-1 would be left empty"
+pass "--disable makes its change to sudo and polkit-1 as a pair, and stops with nothing written when polkit-1 holds only the FIDO2 line"
 
 # Regression (round 12, 8-X-15 lock removal): --disable refuses a directory
 # or FIFO at omarchy-lock-fido2 before changing sudo, polkit-1, /etc/fido2

@@ -448,8 +448,9 @@ ShellRoot {
   }
 
   function pluginServiceFor(pluginId, requestedId) {
-    if (!shell.pluginOwnsTarget(pluginId, requestedId)) return null
-    return shell.serviceFor(shell.pluginRegistry.resolveEnabledId(requestedId))
+    var id = String(requestedId || "")
+    if (!shell.pluginOwnsTarget(pluginId, id)) return null
+    return shell.serviceFor(shell.pluginRegistry.resolveEnabledId(id))
   }
 
   function barEntryConfigured(pluginId) {
@@ -693,6 +694,7 @@ ShellRoot {
         return allowOwnService ? shell.pluginServiceFor(key, requestedId) : null
       },
       _firstPartyServiceLookup: function(requestedId) {
+        requestedId = String(requestedId || "")
         if (allowOwnService && shell.pluginOwnsTarget(key, requestedId))
           return shell.pluginServiceFor(key, requestedId)
         return hasCurrentBarCapabilities() ? (firstPartyServices[requestedId] || null) : null
@@ -731,6 +733,7 @@ ShellRoot {
         return shell.isPluginOpen(shell.pluginRegistry.resolveEnabledId(requestedId))
       },
       _updateSettings: function(requestedId, settings) {
+        requestedId = String(requestedId || "")
         if (shell.pluginOwnsTarget(key, requestedId)) return shell.updateEntryInline(key, settings)
         if (hasCurrentBarCapabilities() && shell.barEntryConfigured(requestedId))
           return shell.updateEntryInline(requestedId, settings)
@@ -1437,7 +1440,7 @@ ShellRoot {
     if (shell.startupDeferring || deferredStartupTimer.running) {
       if (!shell.pluginReloading) shell.syncPanelEntries()
     }
-    id = shell.pluginRegistry.resolveEnabledId(pluginId)
+    id = shell.pluginRegistry.resolveEnabledId(id)
     if (!id) return false
     var plugins = shell.pluginRegistry.installedPlugins
     if (!plugins[id]) {
@@ -1487,7 +1490,7 @@ ShellRoot {
       shell.forgetPanelPayloads(id)
       return true
     }
-    id = shell.pluginRegistry.resolveEnabledId(pluginId)
+    id = shell.pluginRegistry.resolveEnabledId(id)
     if (!id) return false
     if (shell.isBarWidgetPanelPlugin(id)) {
       var hidden = shell.bar && typeof shell.bar.hideBarWidget === "function"
@@ -1532,10 +1535,20 @@ ShellRoot {
 
   function toggle(pluginId, payloadJson) {
     // A face window opens on the daemon's summon and closes on its hide;
-    // nothing toggles one (a shortcut, a panel key, a plugin).
-    if (shell.facadeNamesAuthWindow(pluginId)) return false
-    var id = shell.pluginRegistry.resolveEnabledId(pluginId)
+    // nothing toggles one (a shortcut, a panel key, a plugin). The id is
+    // made a string once, first, as a plugin facade's callbacks do: a
+    // replacement bar names the panel a shortcut toggles.
+    var id = String(pluginId || "")
+    if (shell.facadeNamesAuthWindow(id)) return false
+    id = shell.pluginRegistry.resolveEnabledId(id)
     return isPluginOpen(id) ? hide(id) : summon(id, payloadJson)
+  }
+
+  // The id of the panel the bar has at INDEX in SECTION, or "". The bar may
+  // be a plugin, so what it answers is made a string once, here.
+  function panelIdAt(section, index) {
+    return shell.bar && typeof shell.bar.panelWidgetIdAt === "function"
+      ? String(shell.bar.panelWidgetIdAt(section, index) || "") : ""
   }
 
   // Map of pluginId -> Loader, populated by the Instantiator delegate below.
@@ -2030,9 +2043,7 @@ ShellRoot {
       var colon = entry.target.indexOf(":")
       var section = colon >= 0 ? entry.target.slice(0, colon) : "right"
       var index = colon >= 0 ? entry.target.slice(colon + 1) : entry.target
-      var id = shell.bar && typeof shell.bar.panelWidgetIdAt === "function"
-        ? shell.bar.panelWidgetIdAt(section, index)
-        : ""
+      var id = shell.panelIdAt(section, index)
       if (id) shell.toggle(id, "{}")
     } else if (entry.kind === "brightness") {
       if (!shell.brightnessKeys.handle(entry.target))
@@ -2409,9 +2420,7 @@ ShellRoot {
     // it after the bar is rearranged. Returns the id it acted on, or "unknown"
     // when the section holds no panel at that position.
     function togglePanelAt(section: string, index: string): string {
-      var id = shell.bar && typeof shell.bar.panelWidgetIdAt === "function"
-        ? shell.bar.panelWidgetIdAt(section, index)
-        : ""
+      var id = shell.panelIdAt(section, index)
       if (!id) return "unknown"
       shell.toggle(id, "{}")
       return id

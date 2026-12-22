@@ -717,13 +717,17 @@ pass "with face set up the lock screen takes the key through the daemon's key-un
         [[ $scenario == "missing-${stack%-1}" ]] && child=absent
         printf '%s\nauth %s %s\n' "$face" "$how" "$child" >"$d/$stack"
       done
-      chk=0; (check_key_lines) >/dev/null 2>&1 || chk=$?
+      chk=0; why=$( (check_key_lines) 2>&1) || chk=$?
       rc=0; (set -e; setup_pam_config) >/dev/null 2>&1 || rc=$?
       writes=$(paste -sd, "$d/writes")
       if [[ $scenario == healthy && $how == include ]]; then
         [[ $chk == 0 && $rc == 0 && $writes == sudo,polkit-1,omarchy-lock-fido2 ]] || bad+="$how $scenario: preflight=$chk setup_pam_config=$rc writes=$writes; "
       else
-        [[ $chk == 2 && $rc == 2 && -z $writes ]] || bad+="$how $scenario: preflight=$chk setup_pam_config=$rc writes=$writes; "
+        # The missing child is what stops it, not the line that names it;
+        # a healthy substack is a line these edits do not know.
+        reason="$d/absent (no such stack)"
+        [[ $scenario != healthy ]] || reason="auth substack system-auth (line 2 "
+        [[ $chk == 2 && $rc == 2 && -z $writes && $why == *"$reason"* ]] || bad+="$how $scenario: preflight=$chk setup_pam_config=$rc writes=$writes why=$why; "
       fi
     done
   done
@@ -743,9 +747,10 @@ printf 'omarchy-pkg-add\t%s\n' "$*" >>"$TEST_LOG"
 SH
 chmod +x "$stub_bin/omarchy-pkg-add"
 refused_first() {
-  local name=$1 rc=0
-  invoke_setup || rc=$?
-  (( rc == 2 )) || fail "FIDO2 setup stops with 2 ($name)" "rc=$rc $(cat "$calls")"
+  local name=$1 reason=${2:-} rc=0
+  invoke_setup 2>"$test_tmp/refused.err" || rc=$?
+  (( rc == 2 )) || fail "FIDO2 setup stops with 2 ($name)" "rc=$rc $(cat "$test_tmp/refused.err" "$calls")"
+  grep -qF -- "$reason" "$test_tmp/refused.err" || fail "FIDO2 setup stops for the reason it should ($name)" "want '$reason': $(cat "$test_tmp/refused.err")"
   ! grep -q '^omarchy-pkg-add' "$calls" || fail "FIDO2 setup installs nothing ($name)" "$(cat "$calls")"
   [[ ! -s $stages && ! -s $pamu_targets && ! -e $authfile ]] || fail "FIDO2 setup registers no key ($name)" "$(cat "$calls")"
   ! grep -q $'^sudo\tinstall\t-m\\|^sudo\tmktemp\t'"$pamd" "$calls" || fail "FIDO2 setup writes no stack ($name)" "$(cat "$calls")"
@@ -753,12 +758,12 @@ refused_first() {
 for how in include substack; do
   reset_run
   printf 'auth %s absent\n' "$how" >"$pamd/sudo"
-  refused_first "sudo ${how}s a missing stack"
+  refused_first "sudo ${how}s a missing stack" "$pamd/absent (no such stack)"
   [[ $(cat "$pamd/sudo") == "auth $how absent" ]] || fail "sudo is left as it was ($how)"
 done
 reset_run
 printf 'auth required pam_unix.so\0x\nauth include system-auth\n' >"$pamd/polkit-1"
-refused_first "polkit-1 with a NUL byte"
+refused_first "polkit-1 with a NUL byte" "a NUL byte"
 cp "$pamd/system-auth" "$test_tmp/system-auth.keep"
 for sa in missing u2f odd; do
   reset_run
@@ -768,7 +773,7 @@ for sa in missing u2f odd; do
     u2f) printf 'auth sufficient pam_u2f.so cue\n' >"$pamd/system-auth" ;;
     odd) printf 'auth required pam_unix.so [x]\n' >"$pamd/system-auth" ;;
   esac
-  refused_first "no polkit-1 over a $sa system-auth"
+  refused_first "no polkit-1 over a $sa system-auth" "polkit-1 cannot be created by this setup"
   [[ ! -e $pamd/polkit-1 ]] || fail "no polkit-1 is created over a $sa system-auth"
 done
 cp "$test_tmp/system-auth.keep" "$pamd/system-auth"
@@ -922,8 +927,17 @@ for state in absent sudo-only; do
       fi
       lane="$pamd/omarchy-lock-fido2"
       if [[ $how == include ]]; then
+        # The service is in its final form, include and all, so FIDO2 setup
+        # changes nothing in it and only the lane's removal can stop it.
         printf 'account required pam_unix.so\n' >"$lane"
-        printf 'account include omarchy-lock-fido2\n' >>"$pamd/$service"
+        if [[ $service == polkit-1 ]]; then
+          printf '%s\n' "$u2f_polkit" >"$pamd/$service"
+        elif [[ $state == sudo-only ]]; then
+          printf '%s\n%s\n' "$face_sudo" "$fb" >"$pamd/$service"
+        else
+          printf '%s\n' "$u2f_sudo" >"$pamd/$service"
+        fi
+        printf 'auth include system-auth\naccount include omarchy-lock-fido2\n' >>"$pamd/$service"
       else
         # A service already in its final form keeps the link on a rerun.
         if [[ $service == polkit-1 ]]; then
@@ -942,6 +956,8 @@ for state in absent sudo-only; do
         fail "FIDO2 refuses lane removal before setup ($state face, $service, $how)" "rc=$rc $(cat "$test_tmp/r13.err")"
       grep -qF "$pamd/$service" "$test_tmp/r13.err" && [[ -f $lane ]] ||
         fail "preflight names $service and keeps its key lane" "$(cat "$test_tmp/r13.err")"
+      ! grep -q 'the change cannot be made' "$test_tmp/r13.err" && grep -q 'no such stack' "$test_tmp/r13.err" ||
+        fail "the lane's removal is what stops setup ($state face, $service, $how)" "$(cat "$test_tmp/r13.err")"
       [[ $how != link ]] || rm "$pamd/$service"
     done
   done
@@ -1014,3 +1030,20 @@ rm -f "$pamd/pam_u2f.so"
 reset_run
 pass "without face, FIDO2 setup refuses a second key line or a line it does not know before installing or registering"
 # r15-fido2-end
+
+# r16-fido2-start
+# Regression (round 15, 15-SX-1): a face line typed above the fingerprint
+# line is an order nothing here writes, so FIDO2 setup leaves the file as it
+# is and names the line, before installing or registering anything.
+for service in sudo polkit-1; do
+  mine=$face_sudo; [[ $service == sudo ]] || mine=$face_polkit
+  setup_refused "$service" "$mine"$'\nauth sufficient pam_fprintd.so\nauth include system-auth' 'auth sufficient pam_fprintd.so (line 2 '
+done
+reset_run
+printf '%s\n' "$lock_face" >"$pamd/omarchy-lock-face"
+printf 'auth sufficient pam_fprintd.so\n%s\nauth include system-auth\n' "$face_sudo" >"$pamd/sudo"
+invoke_setup || fail "FIDO2 setup still takes the order setup writes" "$(cat "$calls")"
+[[ $(<"$pamd/sudo") == $'auth sufficient pam_fprintd.so\n'"$face_sudo"$'\n'"$fb"$'\nauth include system-auth' ]] || fail "and ends fingerprint, face, the key, the password" "$(cat "$pamd/sudo")"
+reset_run
+pass "FIDO2 setup refuses a face line above the fingerprint line, and takes the one below it"
+# r16-fido2-end
