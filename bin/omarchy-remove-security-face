@@ -56,6 +56,15 @@ strip_face_line() {
   fi
 }
 
+# A removal that stops says which face lines still sign in, by file and line.
+say_still_on() {
+  local lines
+  lines=$(pam_stack_active_lines face /etc/pam.d/sudo /etc/pam.d/polkit-1)
+  [[ -n $lines ]] || return 0
+  echo -e "\e[31mFace login is still on:\e[0m" >&2
+  sed 's/^/  /' <<<"$lines" >&2
+}
+
 # The polkit override setup created goes whole while it still matches
 # setup's copy, checked and removed under the PAM edit lock.
 remove_created_polkit_locked() {
@@ -86,17 +95,20 @@ for pam_file in /etc/pam.d/sudo /etc/pam.d/polkit-1; do
     echo -e "\e[31mFace authentication was not removed: ${pam_file##*/}, or a stack it includes, is not one removal can read as libpam reads it.\e[0m" >&2
     printf '  %s\n' "$pam_problem" >&2
     echo "Keep every line of it to the plain forms (no backslash, no bracket outside one [code=action ...] control, no # partway through a line, includes of readable regular files with no loop); then run this again." >&2
+    say_still_on
     exit 1
   fi
   if pam_problem=$(pam_stack_included_problem "$pam_file"); then
     echo -e "\e[31mFace authentication was not removed: ${pam_file##*/} includes a stack removal does not change.\e[0m" >&2
     printf '  %s\n' "$pam_problem" >&2
     echo "Take the line out of that stack by hand (it serves every service that includes it), or make it readable; then run this again." >&2
+    say_still_on
     exit 1
   fi
   if ! pam_problem=$(pam_stack_render "$pam_file" unface "" 2>&1 >/dev/null); then
     echo -e "\e[31mFace authentication was not removed: ${pam_file##*/} cannot be changed as intended.\e[0m" >&2
     printf '  %s\n' "$pam_problem" >&2
+    say_still_on
     exit 1
   fi
 done
@@ -111,7 +123,8 @@ if pam_problem=$(pam_stack_pair_problem "$pam_dir/sudo" unface "" "$pam_dir/polk
   "$pam_dir/omarchy-lock-fido2" "" "$pam_dir/omarchy-lock-face" ""); then
   echo -e "\e[31mFace authentication was not removed: sudo and polkit-1 cannot both be changed as intended.\e[0m" >&2
   printf '  %s\n' "$pam_problem" >&2
-  echo "Keep a line of its own in each stack besides the face line (polkit-1's vendor stack includes system-auth), and keep sudo and polkit-1 from including each other; then run this again." >&2
+  echo "Keep a line of its own in each stack besides the face line (polkit-1's vendor stack includes system-auth), and keep sudo and polkit-1 from including each other; then run this again. Where the line named is one Omarchy did not write, take the face line out of that file by hand instead." >&2
+  say_still_on
   exit 1
 fi
 
@@ -120,7 +133,7 @@ fi
 # and update or remove polkit-1 before removing either lock stack. If a
 # service links to a lock stack, the edit atomically replaces the link
 # with a regular file while its target is still there.
-strip_face_line /etc/pam.d/sudo
+strip_face_line /etc/pam.d/sudo || { say_still_on; exit 1; }
 # Setup created polkit's override and nothing has touched it since:
 # deleting it returns polkit to the vendor stack. The marker is the copy
 # setup kept of what it wrote; a marker from an older setup is empty and
@@ -132,6 +145,7 @@ if sudo test -f "$created_marker" && [[ -f /etc/pam.d/polkit-1 ]]; then
 fi
 if (( polkit_status == 2 )); then
   echo -e "\e[31mThe polkit override setup created could not be removed.\e[0m" >&2
+  say_still_on
   exit 1
 fi
 if (( polkit_status == 1 )); then
@@ -139,7 +153,7 @@ if (( polkit_status == 1 )); then
   # lines of its own (a fingerprint or FIDO2 setup inserts into the same
   # file). Only our line goes; the file stays for whatever else is in it now,
   # and the marker goes so a later run cannot claim the file again.
-  strip_face_line /etc/pam.d/polkit-1
+  strip_face_line /etc/pam.d/polkit-1 || { say_still_on; exit 1; }
   if sudo test -f "$created_marker"; then sudo rm -f "$created_marker"; fi
 fi
 # The marker was the directory's only file.

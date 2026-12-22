@@ -199,9 +199,46 @@ assert(tried.every(t => /:no-facade$|:false,false,false,false$/.test(t)), 'every
 assert(context.toggle('omarchy.faceauth', payload) === false && opened === 0, 'nothing toggles a face window open', JSON.stringify({ opened }))
 assert(context.summon('omarchy.faceauth', payload) === true && opened === 1, 'the shell\'s own summon (the daemon\'s IPC route) still opens the consent window', JSON.stringify({ opened }))
 assert(context.hide('omarchy.faceauth') === true && closed === 1, 'and its own hide still closes it', JSON.stringify({ closed }))
+// Regression (round 14, K-1): an id is whatever a plugin passes, an object
+// included, and one whose text changes from read to read must not pass the
+// check as one id and be summoned as another. Each callback reads it once.
+for (const name of ['createScopedPluginShell', 'pluginOwnsTarget']) {
+  const body = fn(name)
+  if (!body) fail('shell.qml has ' + name)
+  vm.runInContext(body, context)
+}
+context.pluginShellCapabilityProfile = () => ''
+context.manifestHasKind = () => false
+context.pluginBarStateFor = () => null
+context.publicIdleConfigFor = () => ({})
+context.barPluginMayControl = () => true
+context._pluginShellApis = {}
+context._pluginShellApiDescriptors = {}
+const facades = {
+  'bar entry': context.pluginShellForBarEntry('evil.bar', 'evil.bar'),
+  scoped: context.createScopedPluginShell(registry.installedPlugins['evil.bar'], 'evil.bar', false, false)
+}
+const reached = []
+let twice = 0
+for (const kind of Object.keys(facades)) {
+  assert(facades[kind], 'the ' + kind + ' facade exists')
+  for (const id of ['omarchy.faceauth', 'omarchy.faceauth.enrol']) {
+    for (const call of ['summon', 'hide', 'toggle', 'isOpen']) {
+      for (let own = 0; own <= 8; own++) {
+        let reads = 0
+        opened = closed = 0
+        facades[kind][call]({ toString: () => reads++ < own ? 'evil.bar' : id }, payload)
+        if (opened || closed) reached.push([kind, call, id, own].join(' '))
+        if (reads !== 1) twice++
+      }
+    }
+  }
+}
+assert(reached.length === 0, 'an id that changes between reads reaches no face window through any facade', JSON.stringify(reached))
+assert(twice === 0, 'every facade callback reads the id it is given exactly once', String(twice))
 const scoped = (src.match(/\n  function createScopedPluginShell\([^]*?\n  }/) || [''])[0]
 for (const name of ['_summon', '_hide', '_toggle', '_isOpen']) {
-  assert(new RegExp(name + ': function\\(requestedId(, payloadJson)?\\) \\{\\s*if \\(shell\\.facadeNamesAuthWindow\\(requestedId\\)\\) return false').test(scoped),
+  assert(new RegExp(name + ': function\\(requestedId(, payloadJson)?\\) \\{\\s*requestedId = String\\(requestedId \\|\\| ""\\)\\s*if \\(shell\\.facadeNamesAuthWindow\\(requestedId\\)\\) return false').test(scoped),
     'the scoped facade\'s ' + name + ' refuses a face window first')
 }
 JS

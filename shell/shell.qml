@@ -702,6 +702,7 @@ ShellRoot {
           ? shell.pluginShellForBarEntry(cacheKey + ":" + ownerId, moduleName) : null
       },
       _summon: function(requestedId, payloadJson) {
+        requestedId = String(requestedId || "")
         if (shell.facadeNamesAuthWindow(requestedId)) return false
         if (!shell.pluginOwnsTarget(key, requestedId)
             && !shell.barPluginMayControl(currentManifest(), requestedId)
@@ -709,18 +710,21 @@ ShellRoot {
         return shell.summon(shell.pluginRegistry.resolveEnabledId(requestedId), payloadJson)
       },
       _hide: function(requestedId) {
+        requestedId = String(requestedId || "")
         if (shell.facadeNamesAuthWindow(requestedId)) return false
         if (!shell.pluginOwnsTarget(key, requestedId)
             && !shell.barPluginMayControl(currentManifest(), requestedId)) return false
         return shell.hide(shell.pluginRegistry.resolveEnabledId(requestedId))
       },
       _toggle: function(requestedId, payloadJson) {
+        requestedId = String(requestedId || "")
         if (shell.facadeNamesAuthWindow(requestedId)) return false
         if (!shell.pluginOwnsTarget(key, requestedId)
             && !shell.barPluginMayControl(currentManifest(), requestedId)) return false
         return shell.toggle(shell.pluginRegistry.resolveEnabledId(requestedId), payloadJson)
       },
       _isOpen: function(requestedId) {
+        requestedId = String(requestedId || "")
         if (shell.facadeNamesAuthWindow(requestedId)) return false
         if (!shell.pluginOwnsTarget(key, requestedId)
             && !shell.barPluginMayControl(currentManifest(), requestedId)) return false
@@ -772,7 +776,9 @@ ShellRoot {
   // or the one it resolves to. No facade (scoped, hosted or a bar entry's)
   // summons, hides, toggles or reads one: the face windows answer the
   // shell's own IPC (the daemon's `omarchy-shell -s shell summon`) and
-  // nothing a plugin is handed.
+  // nothing a plugin is handed. Each callback makes the id a string once,
+  // first, so an object whose text changes between reads cannot pass this
+  // check as one id and be summoned as another.
   function facadeNamesAuthWindow(requestedId) {
     var id = String(requestedId || "")
     return shell.isAuthWindow(id)
@@ -804,22 +810,26 @@ ShellRoot {
       pluginId: target,
       barConfig: shell.publicBarConfig(),
       _summon: function(requestedId, payloadJson) {
+        requestedId = String(requestedId || "")
         if (shell.facadeNamesAuthWindow(requestedId) || shell.facadeNamesAuthWindow(target)) return false
         if (!owns(requestedId)
             && !shell.pluginCloneMaySummon(currentManifest(), requestedId)) return false
         return shell.summon(shell.pluginRegistry.resolveEnabledId(requestedId), payloadJson)
       },
       _hide: function(requestedId) {
+        requestedId = String(requestedId || "")
         if (shell.facadeNamesAuthWindow(requestedId) || shell.facadeNamesAuthWindow(target)) return false
         return owns(requestedId)
           ? shell.hide(shell.pluginRegistry.resolveEnabledId(target)) : false
       },
       _toggle: function(requestedId, payloadJson) {
+        requestedId = String(requestedId || "")
         if (shell.facadeNamesAuthWindow(requestedId) || shell.facadeNamesAuthWindow(target)) return false
         return owns(requestedId)
           ? shell.toggle(shell.pluginRegistry.resolveEnabledId(target), payloadJson) : false
       },
       _isOpen: function(requestedId) {
+        requestedId = String(requestedId || "")
         if (shell.facadeNamesAuthWindow(requestedId) || shell.facadeNamesAuthWindow(target)) return false
         return owns(requestedId)
           ? shell.isPluginOpen(shell.pluginRegistry.resolveEnabledId(target)) : false

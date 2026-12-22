@@ -13,10 +13,11 @@ function pamLines(raw) {
 // The words of a PAM auth line from its module field on (the module, then
 // its arguments), or none for any other line. Read only on lines that fit
 // the allowlist (pamLineProblem): `[-]type control module args`, the type
-// compared without case, the control one word or one bracketed field.
+// compared without case, the control one word or one bracketed field. An
+// include or substack names a stack, never a module, so it has none.
 function pamAuthWords(rawLine) {
   var line = String(rawLine || "")
-  var match = line.match(/^[ \t]*-?auth[ \t]+(?:\[[^\]]*\][ \t]+|[^ \t[]+[ \t]+)([^ \t][\s\S]*)?$/i)
+  var match = line.match(/^[ \t]*-?auth[ \t]+(?!(?:include|substack)[ \t])(?:\[[^\]]*\][ \t]+|[^ \t[]+[ \t]+)([^ \t][\s\S]*)?$/i)
   return match && match[1] ? match[1].split(/[ \t]+/).filter(function(word) { return word !== "" }) : []
 }
 

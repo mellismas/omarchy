@@ -644,6 +644,14 @@ assert(face('auth include /srv/pam/abs\n'), 'an include by absolute path is foll
 assert(fingerprint('auth include fp\nauth include system-auth\n'), 'a fingerprint line in an included stack is fingerprint')
 assert(!face('auth include system-auth\n') && !fingerprint('auth include system-auth\n'), 'Arch\'s system-auth holds neither')
 assert(!face('account include child\n'), 'a non-auth include is not part of the auth stack')
+// Round 14 (SX-1): the word after include or substack names a stack, even
+// one named like a module.
+files['/etc/pam.d/pam_fprintd.so'] = files['/etc/pam.d/pam_faceauth.so'] = 'auth required pam_unix.so\n'
+for (const how of ['include', 'substack', 'Include', 'SUBSTACK']) {
+  assert(!fingerprint('auth ' + how + ' pam_fprintd.so\n'), 'a stack named pam_fprintd.so is not fingerprint (' + how + ')')
+  assert(!face('auth ' + how + ' pam_faceauth.so socket=/run/faceauth/sock consent\n'), 'a stack named pam_faceauth.so is not the face window (' + how + ')')
+}
+assert(fingerprint('auth sufficient pam_fprintd.so\n') && face(consent + '\n'), 'the modules themselves still count')
 assert(!face('auth include missing\n'), 'a stack it cannot read adds nothing')
 assert(!face(consent + '\nauth include missing\n'), 'a consent line beside a stack it cannot read is not configured (round 10)')
 assert(!face('auth include loop\n'), 'an include loop ends')

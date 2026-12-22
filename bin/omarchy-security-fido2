@@ -7,7 +7,7 @@
 set -e
 set -o pipefail
 
-source "${OMARCHY_PATH:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)}/install/helpers/pam-stack.sh"
+source "$OMARCHY_PATH/install/helpers/pam-stack.sh"
 
 authdir=/etc/fido2
 authfile=/etc/fido2/fido2
@@ -302,6 +302,15 @@ setup_fido2() {
   fi
 }
 
+# A removal that stops says which key lines still sign in, by file and line.
+say_still_on() {
+  local lines
+  lines=$(pam_stack_active_lines fido2 /etc/pam.d/sudo /etc/pam.d/polkit-1)
+  [[ -n $lines ]] || return 0
+  echo -e "\e[31mSecurity key login is still on:\e[0m" >&2
+  sed 's/^/  /' <<<"$lines" >&2
+}
+
 # Every active FIDO2 line goes, in one step per stack, and sudo's face line
 # goes back to plain `sufficient` with no FIDO2 line left for it to jump
 # over (install/helpers/pam-stack.sh).
@@ -317,11 +326,11 @@ remove_u2f_lines() {
 
 remove_pam_config() {
   # Remove from sudo
-  remove_u2f_lines /etc/pam.d/sudo sudo
+  remove_u2f_lines /etc/pam.d/sudo sudo || { say_still_on; return 1; }
 
   # Remove from polkit
   if [[ -f /etc/pam.d/polkit-1 ]]; then
-    remove_u2f_lines /etc/pam.d/polkit-1 polkit
+    remove_u2f_lines /etc/pam.d/polkit-1 polkit || { say_still_on; return 1; }
   fi
 
   # Remove from the lock screen: its key lane shows only while this exists
@@ -351,12 +360,14 @@ check_included_key_lines() {
       echo -e "\e[31mFIDO2 authentication was not removed: ${file##*/}, or a stack it includes, is not one removal can read as libpam reads it.\e[0m" >&2
       printf '  %s\n' "$problem" >&2
       echo "Keep every line of it to the plain forms (no backslash, no bracket outside one [code=action ...] control, no # partway through a line, includes of readable regular files with no loop); then run this again." >&2
+      say_still_on
       exit 1
     fi
     if problem=$(pam_stack_included_problem "$file"); then
       echo -e "\e[31mFIDO2 authentication was not removed: ${file##*/} includes a stack removal does not change.\e[0m" >&2
       printf '  %s\n' "$problem" >&2
       echo "Take the line out of that stack by hand (it serves every service that includes it), or make it readable; then run this again." >&2
+      say_still_on
       exit 1
     fi
   done
@@ -367,7 +378,8 @@ check_included_key_lines() {
   if problem=$(pam_stack_pair_problem /etc/pam.d/sudo unfido2 "" /etc/pam.d/polkit-1 unfido2 "" "" "$lock_pam" ""); then
     echo -e "\e[31mFIDO2 authentication was not removed: sudo and polkit-1 cannot both be changed as intended.\e[0m" >&2
     printf '  %s\n' "$problem" >&2
-    echo "Keep a line of its own in each stack besides the FIDO2 line (polkit-1's vendor stack includes system-auth), and keep sudo and polkit-1 from including each other; then run this again." >&2
+    echo "Keep a line of its own in each stack besides the FIDO2 line (polkit-1's vendor stack includes system-auth), and keep sudo and polkit-1 from including each other; then run this again. Where the line named is one Omarchy did not write, take the FIDO2 line out of that file by hand instead." >&2
+    say_still_on
     exit 1
   fi
 }

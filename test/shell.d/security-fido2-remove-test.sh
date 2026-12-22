@@ -285,15 +285,20 @@ printf '%s # key-fallback disabled\nauth include system-auth\n' "$face_sudo" >"$
 printf '%s\nauth include system-auth\n' "$face_sudo" >"$pamd/sudo"
 ! invoke_active || fail "--active fails when only face consent is configured"
 
-# --active also works when OMARCHY_PATH is unset (e.g., direct invocation).
+# Without OMARCHY_PATH, like the rest of Omarchy's scripts, the command
+# stops before it does anything: it never looks for the helper next to
+# itself, where a packaged install does not keep it (K-8).
 mkdir -p "$omarchy_tree/bin"
 cp "$remove_copy" "$omarchy_tree/bin/omarchy-security-fido2"
 printf '%s\n%s\nauth include system-auth\n' "$face_sudo" "$fb" >"$pamd/sudo"
-env -u OMARCHY_PATH bash "$omarchy_tree/bin/omarchy-security-fido2" --active ||
-  fail "--active succeeds with OMARCHY_PATH unset when key-fallback is active"
-printf '%s\nauth include system-auth\n' "$face_sudo" >"$pamd/sudo"
-! env -u OMARCHY_PATH bash "$omarchy_tree/bin/omarchy-security-fido2" --active ||
-  fail "--active fails with OMARCHY_PATH unset when FIDO2 is inactive"
+before_sudo=$(<"$pamd/sudo")
+for arg in --active --disable; do
+  : >"$calls"
+  rc=0
+  env -u OMARCHY_PATH TEST_LOG="$calls" PATH="$stub_bin:$PATH" bash "$omarchy_tree/bin/omarchy-security-fido2" "$arg" </dev/null >"$test_tmp/k8.out" 2>&1 || rc=$?
+  (( rc != 0 )) && grep -q 'install/helpers/pam-stack.sh' "$test_tmp/k8.out" || fail "$arg stops at the missing helper with OMARCHY_PATH unset" "rc=$rc $(cat "$test_tmp/k8.out")"
+  [[ ! -s $calls && $(<"$pamd/sudo") == "$before_sudo" ]] || fail "$arg changes nothing with OMARCHY_PATH unset" "$(cat "$calls" "$pamd/sudo")"
+done
 pass "--active checks only active pam_u2f and key-fallback directives"
 
 # Regression (SX-1): --active and --disable match only the PAM module field,
@@ -516,8 +521,11 @@ for service in sudo polkit-1 key-unlock; do
   mkdir -p "$authdir"
   printf 'synthetic\n' >"$authdir/fido2"
   printf 'account required pam_unix.so\n' >"$lock_pam"
+  # The stack with the odd line holds no key line, so it needs no change
+  # and only what it needs stops --disable.
   for file in sudo polkit-1; do
-    printf 'auth sufficient pam_u2f.so cue authfile=/etc/fido2/fido2\nauth include system-auth\n' >"$pamd/$file"
+    printf 'auth include system-auth\n' >"$pamd/$file"
+    [[ $file == "$service" ]] || printf 'auth sufficient pam_u2f.so cue authfile=/etc/fido2/fido2\nauth include system-auth\n' >"$pamd/$file"
   done
   if [[ $service == key-unlock ]]; then
     printf 'auth sufficient pam_faceauth.so key-unlock\n' >>"$pamd/sudo"
@@ -554,3 +562,80 @@ invoke_remove 2>"$test_tmp/r14.err" || rc=$?
   fail "--disable leaves both stacks, the key lane and registration alone" "$(cat "$calls")"
 pass "--disable refuses key-unlock even beside key-fallback before making changes"
 # r14-fido2-remove-end
+
+# r15-fido2-remove-start
+# Regression (round 14, SN-4): a line with key-unlock is a lock screen's,
+# whatever else it carries, so --active does not count one as FIDO2.
+rm -f "$pamd/polkit-1" "$lock_pam"
+for words in 'key-fallback key-unlock' 'key-unlock key-fallback' 'key-unlock'; do
+  printf 'auth sufficient pam_faceauth.so socket=/run/faceauth/sock %s\nauth include system-auth\n' "$words" >"$pamd/sudo"
+  rc=0; invoke_active || rc=$?
+  (( rc == 1 )) || fail "--active does not count a lock-only line ($words)" "rc=$rc"
+done
+pass "--active does not count a key-unlock line, whatever else it carries"
+
+# Regression (round 14, 14-SC-1 and SX-1): --disable changes sudo and
+# polkit-1 only when it knows every line. A jump that counts over the key
+# line, an include named like a module, another module, a hand-written key
+# line: each stops it with 1, the file and line named, nothing changed.
+disable_refused() {
+  local service=$1 stack=$2 named=$3 file rc=0 before_sudo before_polkit
+  mkdir -p "$authdir"
+  printf 'synthetic\n' >"$authdir/fido2"
+  for file in sudo polkit-1; do
+    printf '%s\nauth include system-auth\n' 'auth sufficient pam_u2f.so cue authfile=/etc/fido2/fido2' >"$pamd/$file"
+  done
+  printf '%s\n' "$stack" >"$pamd/$service"
+  before_sudo=$(<"$pamd/sudo"); before_polkit=$(<"$pamd/polkit-1")
+  invoke_remove 2>"$test_tmp/r15.err" || rc=$?
+  (( rc == 1 )) && grep -qF "$pamd/$service" "$test_tmp/r15.err" && grep -qF "$named" "$test_tmp/r15.err" ||
+    fail "--disable names $service and '$named'" "rc=$rc $(cat "$test_tmp/r15.err")"
+  # It never reads as done: every key line that still signs in is shown.
+  grep -q 'Security key login is still on:' "$test_tmp/r15.err" || fail "--disable says the key still signs in" "$(cat "$test_tmp/r15.err")"
+  for file in sudo polkit-1; do
+    while IFS=: read -r at line; do
+      grep -qxF "  $pamd/$file line $at: $line" "$test_tmp/r15.err" || fail "--disable shows line $at of $file" "$(cat "$test_tmp/r15.err")"
+    done < <(grep -nE '^auth +sufficient pam_u2f\.so' "$pamd/$file")
+  done
+  [[ ! -s $calls && -f $authdir/fido2 && $(<"$pamd/sudo") == "$before_sudo" && $(<"$pamd/polkit-1") == "$before_polkit" ]] ||
+    fail "--disable changes nothing ($service, '$named')" "$(cat "$calls" "$pamd/sudo" "$pamd/polkit-1")"
+}
+our_key='auth sufficient pam_u2f.so cue authfile=/etc/fido2/fido2'
+: >"$pamd/pam_u2f.so"
+for service in sudo polkit-1; do
+  for odd in \
+    'auth [success=1 default=ignore] pam_succeed_if.so quiet user ingroup keyless' \
+    'auth [success=2 default=ignore] pam_unix.so try_first_pass' \
+    'auth include pam_u2f.so' \
+    'auth substack pam_u2f.so' \
+    'auth sufficient pam_ssh_agent_auth.so file=/etc/security/authorized_keys' \
+    'auth sufficient pam_u2f.so cue origin=pam://host appid=pam://host'; do
+    disable_refused "$service" "$odd"$'\n'"$our_key"$'\nauth include system-auth' "$odd (line 1 "
+  done
+  disable_refused "$service" "$our_key"$'\nauth include system-auth\nauth required pam_unix.so' 'auth required pam_unix.so (line 3 '
+  disable_refused "$service" "$our_key"$'\nauth required pam_unix.so' 'auth required pam_unix.so (line 2 '
+  # The hand-written line alone, as a wiki has it.
+  disable_refused "$service" $'auth sufficient pam_u2f.so cue\nauth include system-auth' 'auth sufficient pam_u2f.so cue (line 1 '
+done
+rm -rf "$authdir" "$pamd/pam_u2f.so" "$pamd/polkit-1"
+# With no key line left to sign in, a finished removal says nothing of one.
+printf 'auth include system-auth\n' >"$pamd/sudo"
+invoke_remove 2>"$test_tmp/r15.err" || fail "--disable finishes with no key line" "$(cat "$test_tmp/r15.err")"
+! grep -q 'still on' "$test_tmp/r15.err" || fail "--disable claims no key line where there is none" "$(cat "$test_tmp/r15.err")"
+# What stock Arch and Omarchy write still comes apart whole: the header,
+# the lid gate and its fingerprint line, and every other type's lines.
+kept=$'#%PAM-1.0\nauth      [success=1 default=ignore] pam_exec.so quiet /usr/bin/omarchy-hw-laptop-closed\nauth      sufficient pam_fprintd.so'
+tail=$'auth\t\tinclude\t\tsystem-auth\naccount\t\tinclude\t\tsystem-auth\nsession\t\tinclude\t\tsystem-auth\nsession\t\toptional\tpam_systemd.so class=none'
+printf '%s\n%s\n%s\n' "$kept" "$our_key" "$tail" >"$pamd/sudo"
+invoke_remove || fail "--disable edits a stack Arch and Omarchy wrote"
+[[ $(<"$pamd/sudo") == "$kept"$'\n'"$tail" ]] || fail "--disable takes only the key line" "$(cat "$pamd/sudo")"
+# The jump an earlier face setup wrote goes with the key line it counts,
+# whether its words are apart by spaces or tabs.
+for gap in ' ' $'\t'; do
+  printf 'auth [success=done%sauthinfo_unavail=1%sdefault=ignore] pam_faceauth.so socket=/run/faceauth/sock consent\n%s\nauth include system-auth\n' "$gap" "$gap" "$our_key" >"$pamd/sudo"
+  invoke_remove || fail "--disable edits the jump form an earlier setup wrote"
+  [[ $(<"$pamd/sudo") == $'auth sufficient pam_faceauth.so socket=/run/faceauth/sock consent\nauth include system-auth' ]] || fail "no jump stays once the key line is gone" "$(cat "$pamd/sudo")"
+done
+printf 'auth include system-auth\n' >"$pamd/sudo"
+pass "--disable changes only stacks whose every line it knows, and names the first line it does not"
+# r15-fido2-remove-end

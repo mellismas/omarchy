@@ -14,7 +14,12 @@
 # they do: each line must fit a short allowlist of plain forms
 # (pam_stack_check, below, which every caller runs before anything else),
 # and anything else is refused before any change, with the file and line
-# named. Before anything is installed or written, every caller also makes
+# named. On top of that, an edit changes sudo or polkit-1 only when it knows
+# the whole file: every line one that stock Arch ships or Omarchy writes, in
+# an order they use (`strange` in pam_stack_awk_lib). A jump, an include or
+# a module an administrator added is never edited around; the file is left as
+# it is, with the line named. A file that needs no change is never refused
+# for this. Before anything is installed or written, every caller also makes
 # its change to sudo and polkit-1 as a pair, without writing, exactly as
 # the write path would make it (pam_stack_pair_problem), and the lock
 # screen's stacks are checked as new stacks then and again right before
@@ -65,7 +70,8 @@ pam_stack_u2f_line() {
 # `conted` is a stack's first line that does not fit, or 0, and `unread`
 # whether one line does not. `module` is a line's module field and `on`
 # the test every check of a line's module goes through: the line's type is
-# auth (without case, one leading `-` allowed) and its module field is
+# auth (without case, one leading `-` allowed), its control is not `include`
+# or `substack`, whose third word names a stack, and its module field is
 # MOD.so, or a path ending in /MOD.so, since a module named by its path
 # counts by its file name, so a line that runs /usr/lib/security/pam_u2f.so
 # is a pam_u2f line (one setup did not write, which the checks below then
@@ -80,7 +86,16 @@ pam_stack_u2f_line() {
 # `=0` and `=1`, which pam_u2f treats differently. `problems` names every
 # key line face setup cannot take over exactly, a second key line, and a
 # line off the allowlist. `plain` reads sudo's face line in the jump form
-# an earlier setup wrote as `sufficient`.
+# an earlier setup wrote as `sufficient`. `strange` names the first line of
+# sudo or polkit-1 that is not part of a stack stock Arch ships or Omarchy
+# writes, or gives "" when there is none. Such a stack is comments and blank
+# lines; then, each optional and in any order, one fingerprint line (with or
+# without Omarchy's lid gate right above it), pam_faceauth lines with a
+# control setup writes (whatever their words, since every edit that touches
+# one takes it out or keeps it whole) and key lines in our form (the modes
+# below deal with a second one); then `auth include system-auth`, once and
+# last; and the account, password and session lines stock sudo and polkit-1
+# have. Words are compared exactly, the space between them not at all.
 pam_stack_awk_lib='
 function act(l) { sub(/#.*/, "", l); return l }
 function module(l,   s) {
@@ -137,7 +152,8 @@ function bad(l,   s, ty, t, rest, inner, n, w, k, key, val, ctl, c, inc, mod) {
 }
 function unread(l) { return bad(l) != "" }
 function conted(n, line,   i) { for (i = 1; i <= n; i++) if (unread(line[i])) return i; return 0 }
-function on(l, mod,   m, t, n, ty) { ty = act(l); sub(/^[ \t]+/, "", ty); sub(/[ \t].*/, "", ty); sub(/^-/, "", ty); if (tolower(ty) != "auth") return 0; m = module(l); t = "/" mod ".so"; n = length(m) - length(t); return m == mod ".so" || (n >= 0 && substr(m, n + 1) == t) }
+function incl(l,   w) { return wds(l, w) > 1 && tolower(w[2]) ~ /^(include|substack)$/ }
+function on(l, mod,   m, t, n, ty) { ty = act(l); sub(/^[ \t]+/, "", ty); sub(/[ \t].*/, "", ty); sub(/^-/, "", ty); if (tolower(ty) != "auth" || incl(l)) return 0; m = module(l); t = "/" mod ".so"; n = length(m) - length(t); return m == mod ".so" || (n >= 0 && substr(m, n + 1) == t) }
 function wds(l, w,   a, n, k, m) { n = split(act(l), a, /[ \t]+/); m = 0; for (k = 1; k <= n; k++) if (a[k] != "") w[++m] = a[k]; return m }
 function has(l, word,   w, n, k) { n = wds(l, w); for (k = 1; k <= n; k++) if (w[k] == word) return 1; return 0 }
 function is_fb(l) { return on(l, "pam_faceauth") && has(l, "key-fallback") && !has(l, "key-unlock") }
@@ -180,7 +196,7 @@ function u2f_line(o,   s) {
   if (o ~ /(^| )cue( |$)/) s = s " cue"
   return s " authfile=/etc/fido2/fido2" tail_words(o)
 }
-function plain(l) { sub(/\[success=done authinfo_unavail=1 default=ignore\]/, "sufficient", l); return l }
+function plain(l) { sub(/\[success=done[ \t]authinfo_unavail=1[ \t]default=ignore\]/, "sufficient", l); return l }
 function problems(n, line, out,   i, keys, m) {
   keys = 0; m = 0
   for (i = 1; i <= n; i++) if (unread(line[i])) out[++m] = line[i] " (" bad(line[i]) ")"
@@ -192,6 +208,25 @@ function problems(n, line, out,   i, keys, m) {
     else if (keys > 1) out[++m] = act(line[i]) " (a second key line)"
   }
   return m
+}
+function norm(l,   w, n, k, s) { n = wds(l, w); s = ""; for (k = 1; k <= n; k++) s = s (k > 1 ? " " : "") w[k]; return s }
+function our_face(s) { return s ~ /^auth (sufficient|\[success=done (auth_err=die|authinfo_unavail=1) default=ignore\]) pam_faceauth\.so( |$)/ }
+function odd(line, i) { return line[i] " (line " i " is not one stock Arch or Omarchy writes there, so this file is not edited)" }
+function strange(n, line,   i, s, gate, prints, incs) {
+  gate = 0; prints = 0; incs = 0
+  for (i = 1; i <= n; i++) {
+    s = norm(line[i])
+    if (s == "") continue
+    if (gate && s != "auth sufficient pam_fprintd.so") return odd(line, gate)
+    if (s ~ /^(account|password|session) include system-auth$/ || s == "session optional pam_systemd.so class=none") continue
+    if (incs) return odd(line, i)
+    if (s == "auth include system-auth") incs = 1
+    else if (s == "auth [success=1 default=ignore] pam_exec.so quiet /usr/bin/omarchy-hw-laptop-closed") gate = i
+    else if (s == "auth sufficient pam_fprintd.so") { if (prints++) return odd(line, i); gate = 0 }
+    else if (!(is_face(line[i]) && our_face(s)) && key_opts(line[i]) == "-") return odd(line, i)
+  }
+  if (gate) return odd(line, gate)
+  return incs ? "" : "no `auth include system-auth` line, which stock Arch and Omarchy always have, so this file is not edited"
 }
 '
 
@@ -299,9 +334,12 @@ pam_stack_exists() {
 # key-fallback line it cannot read, or a second one, fails it.
 #
 # Sudo's face line in the old jump form is written back as `sufficient`.
-# A stack that fails pam_stack_check, or whose includes hold a pam_faceauth
-# or pam_u2f line (pam_stack_included_problem), fails every mode with
-# status 3. Inside a pair check (pam_stack_pair_problem) every stack, FILE
+# A change to a stack with a line or an order these edits do not know
+# (`strange`) fails every mode, with that line named; a stack that needs no
+# change is printed as it is. A stack that fails pam_stack_check, or whose
+# includes hold a pam_faceauth or pam_u2f line
+# (pam_stack_included_problem), fails every mode with status 3. Inside a
+# pair check (pam_stack_pair_problem) every stack, FILE
 # included, reads as that check has changed it.
 pam_stack_render() {
   local file=$1 mode=$2 line=$3 u2fbase problem src=$1 content=""
@@ -337,6 +375,7 @@ pam_stack_render() {
         if (problems(NR, line, why)) { print "cannot take over: " why[1] > "/dev/stderr"; exit 3 }
       } else if (mode == "fido2" || mode == "unface") {
         if (badfb || fbs > 1) { print "cannot carry the key-fallback line over" > "/dev/stderr"; exit 3 }
+        if (mode == "fido2" && problems(NR, line, why)) { print "cannot take over: " why[1] > "/dev/stderr"; exit 3 }
       }
       n = 0; key = ""; haskey = 0
       for (i = 1; i <= NR; i++) {
@@ -378,6 +417,9 @@ pam_stack_render() {
       } else {
         for (i = 1; i <= n; i++) out[++m] = kept[i]
       }
+      same = (m == NR)
+      for (i = 1; same && i <= m; i++) same = (out[i] == line[i])
+      if (!same && (unknown = strange(NR, line)) != "") { print "cannot change this stack: " unknown > "/dev/stderr"; exit 3 }
       for (i = 1; i <= m; i++) print out[i]
     }
   ' "$src" <<<"$content"
@@ -413,6 +455,21 @@ pam_stack_key_problem() {
   return "$status"
 }
 
+# The auth lines in each FILE that sign in by KIND, one per line of output
+# with the file and line number: `fido2` for pam_u2f and key-fallback lines,
+# `face` for consent and look lines. A removal that stops shows these, so
+# it never reads as done while one stays.
+pam_stack_active_lines() {
+  local kind=$1 file
+  shift
+  for file in "$@"; do
+    [[ -f $file && -r $file ]] || continue
+    LC_ALL=C awk -v kind="$kind" "$pam_stack_awk_lib"'
+      (kind == "face" && is_face($0)) || (kind == "fido2" && (is_fb($0) || on($0, "pam_u2f"))) { print FNR ": " $0 }
+    ' "$file" | while IFS= read -r line; do printf '%s line %s\n' "$file" "$line"; done
+  done
+}
+
 # Whether NEW is OLD with only the intended move made: every line that is
 # neither pam_faceauth's nor pam_u2f's kept, in its order; every such line
 # in NEW one that OLD had (a face line read in its plain form), LINE, or a
@@ -421,7 +478,8 @@ pam_stack_key_problem() {
 # line right below it (face), our key-fallback line right below the last
 # face line or a pam_u2f line where there is no face line (fido2), no key
 # line at all (unfido2), or no face or key-fallback line (unface). OLD or
-# NEW with a line off the allowlist never passes.
+# NEW with a line off the allowlist never passes, and neither does a change
+# to or into a stack these edits do not know (`strange`).
 pam_stack_landed() {
   local mode=$1 line=$2 old=$3 new=$4 file=$5 u2fbase
   pam_stack_included_problem "$file" >/dev/null && return 1
@@ -433,6 +491,9 @@ pam_stack_landed() {
     { w[FNR] = $0; nw = FNR }
     END {
       if (unlock || conted(no, o) || conted(nw, w)) exit 1
+      changed = (no != nw)
+      for (i = 1; !changed && i <= no; i++) changed = (o[i] != w[i])
+      if (changed && (strange(no, o) != "" || strange(nw, w) != "")) exit 1
       a = rest(o, no, r1); b = rest(w, nw, r2)
       if (a != b) exit 1
       for (i = 1; i <= a; i++) if (r1[i] != r2[i]) exit 1
@@ -873,10 +934,11 @@ pam_stack_included_line() {
 # One stack's pass of that walk (FILE, or stdin without one): the target of
 # each auth include or substack, one per line, and 0 when the stack's own
 # lines (counted when OWN is 1) hold an auth line of MOD, with WORD when
-# given; 1 when they do not.
+# given; 1 when they do not. A line with key-unlock is a lock screen's, so
+# WORD key-fallback never finds it, whatever else it carries (`is_fb`).
 pam_stack_find_awk() {
   LC_ALL=C awk -v mod="$1" -v word="$2" -v own="$3" "$pam_stack_awk_lib"'
-    own && on($0, mod) && (word == "" || has($0, word)) { found = 1 }
+    own && on($0, mod) && (word == "" || (word == "key-fallback" ? is_fb($0) : has($0, word))) { found = 1 }
     {
       n = wds($0, w); t = tolower(w[1]); sub(/^-/, "", t); c = tolower(w[2])
       if (n >= 3 && t == "auth" && (c == "include" || c == "substack")) print w[3]

@@ -688,8 +688,8 @@ pass "with face set up the lock screen takes the key through the daemon's key-un
 # Regression (round 8, 8-X-15): the preflight checks every stack sudo and
 # polkit-1 include or substack, for both files, before either is written. A
 # missing child under either stops setup with 2 and nothing written, even
-# though the face line found in the parent file answers the consent check;
-# a healthy chain writes sudo, polkit-1 and the lock screen's key lane.
+# though the face line in the parent file answers the consent check, and so
+# does a substack; stock includes write sudo, polkit-1 and the key lane.
 (
   source "$omarchy_tree/install/helpers/pam-stack.sh"
   pam_stack_locked() { "$@"; }
@@ -706,21 +706,21 @@ pass "with face set up the lock screen takes the key through the daemon's key-un
         printf '%s\n' "${1##*/}" >>"$d/writes"
         printf '%s\n' "$2" >"$1"
       }
-      printf 'auth required pam_unix.so\n' >"$d/shared"
+      printf 'auth required pam_unix.so\n' >"$d/system-auth"
       printf 'face\n' >"$d/omarchy-lock-face"
       # The key lane includes system-local-login, checked before the lane
       # is written (round 11).
       printf 'account required pam_unix.so\n' >"$d/system-local-login"
-      : >"$d/writes"
+      : >"$d/writes"; lock_pam="$d/omarchy-lock-fido2"
       for stack in sudo polkit-1; do
-        child=shared
+        child=system-auth
         [[ $scenario == "missing-${stack%-1}" ]] && child=absent
         printf '%s\nauth %s %s\n' "$face" "$how" "$child" >"$d/$stack"
       done
       chk=0; (check_key_lines) >/dev/null 2>&1 || chk=$?
       rc=0; (set -e; setup_pam_config) >/dev/null 2>&1 || rc=$?
       writes=$(paste -sd, "$d/writes")
-      if [[ $scenario == healthy ]]; then
+      if [[ $scenario == healthy && $how == include ]]; then
         [[ $chk == 0 && $rc == 0 && $writes == sudo,polkit-1,omarchy-lock-fido2 ]] || bad+="$how $scenario: preflight=$chk setup_pam_config=$rc writes=$writes; "
       else
         [[ $chk == 2 && $rc == 2 && -z $writes ]] || bad+="$how $scenario: preflight=$chk setup_pam_config=$rc writes=$writes; "
@@ -790,15 +790,15 @@ pass "FIDO2 setup checks every stack, and the one it would create, before instal
 cp "$SHELL_TEST_DIR/pam-stack/system-local-login" "$SHELL_TEST_DIR/pam-stack/system-login" "$pamd/"
 for top in 'auth include sudo' 'auth substack sudo'; do
   reset_run
-  printf '%s\n' "$top" >"$pamd/polkit-1"
+  printf '%s\n%s\n' "$u2f_polkit" "$top" >"$pamd/polkit-1"
   refused_first "polkit-1 has '$top'"
-  [[ $(cat "$pamd/sudo") == 'auth include system-auth' && $(cat "$pamd/polkit-1") == "$top" ]] || fail "both stacks are left as they were ('$top')" "$(cat "$pamd/sudo" "$pamd/polkit-1")"
+  [[ $(cat "$pamd/sudo") == 'auth include system-auth' && $(cat "$pamd/polkit-1") == "$u2f_polkit"$'\n'"$top" ]] || fail "both stacks are left as they were ('$top')" "$(cat "$pamd/sudo" "$pamd/polkit-1")"
 done
 reset_run
-printf 'auth include polkit-1\n' >"$pamd/sudo"
+printf '%s\nauth include polkit-1\n' "$u2f_sudo" >"$pamd/sudo"
 cp "$SHELL_TEST_DIR/pam-stack/polkit-1" "$pamd/polkit-1"
 refused_first "sudo includes polkit-1"
-[[ $(cat "$pamd/sudo") == 'auth include polkit-1' ]] && cmp -s "$pamd/polkit-1" "$SHELL_TEST_DIR/pam-stack/polkit-1" || fail "both stacks are left as they were (sudo includes polkit-1)"
+[[ $(cat "$pamd/sudo") == "$u2f_sudo"$'\nauth include polkit-1' ]] && cmp -s "$pamd/polkit-1" "$SHELL_TEST_DIR/pam-stack/polkit-1" || fail "both stacks are left as they were (sudo includes polkit-1)"
 for top in 'auth sufficient pam_faceauth.so key-fallback extra' $'auth sufficient pam_faceauth.so\nauth sufficient pam_u2f.so cue'; do
   reset_run
   printf '%s\nauth include system-auth\n' "$top" >"$pamd/polkit-1"
@@ -836,15 +836,15 @@ pass "FIDO2 setup makes its change to sudo and polkit-1 as a pair, and checks th
 cp "$SHELL_TEST_DIR/pam-stack/system-local-login" "$SHELL_TEST_DIR/pam-stack/system-login" "$pamd/"
 for top in "auth include /$pamd//sudo" "auth substack /$pamd/sudo"; do
   reset_run
-  printf '%s\nauth include system-auth\n' "$top" >"$pamd/polkit-1"
+  printf '%s\n%s\nauth include system-auth\n' "$u2f_polkit" "$top" >"$pamd/polkit-1"
   refused_first "polkit-1 has '$top'"
-  [[ $(cat "$pamd/sudo") == 'auth include system-auth' && $(cat "$pamd/polkit-1") == "$top"$'\nauth include system-auth' ]] || fail "both stacks are left as they were ('$top')" "$(cat "$pamd/sudo" "$pamd/polkit-1")"
+  [[ $(cat "$pamd/sudo") == 'auth include system-auth' && $(cat "$pamd/polkit-1") == "$u2f_polkit"$'\n'"$top"$'\nauth include system-auth' ]] || fail "both stacks are left as they were ('$top')" "$(cat "$pamd/sudo" "$pamd/polkit-1")"
 done
 reset_run
-printf 'auth include /%s/polkit-1\n' "$pamd" >"$pamd/sudo"
+printf '%s\nauth include /%s/polkit-1\n' "$u2f_sudo" "$pamd" >"$pamd/sudo"
 cp "$SHELL_TEST_DIR/pam-stack/polkit-1" "$pamd/polkit-1"
 refused_first "sudo includes //polkit-1"
-[[ $(cat "$pamd/sudo") == "auth include /$pamd/polkit-1" ]] && cmp -s "$pamd/polkit-1" "$SHELL_TEST_DIR/pam-stack/polkit-1" || fail "both stacks are left as they were (sudo includes //polkit-1)" "$(cat "$pamd/sudo" "$pamd/polkit-1")"
+[[ $(cat "$pamd/sudo") == "$u2f_sudo"$'\n'"auth include /$pamd/polkit-1" ]] && cmp -s "$pamd/polkit-1" "$SHELL_TEST_DIR/pam-stack/polkit-1" || fail "both stacks are left as they were (sudo includes //polkit-1)" "$(cat "$pamd/sudo" "$pamd/polkit-1")"
 lane_case
 mkdir "$pamd/omarchy-lock-fido2"
 rc=0; invoke_setup 2>"$test_tmp/lane.err" || rc=$?
@@ -902,7 +902,7 @@ for kind in dir fifo; do
 done
 lane_case
 printf 'auth required pam_permit.so\n' >"$pamd/omarchy-lock-fido2"
-printf '%s\nauth include omarchy-lock-fido2\nauth include system-auth\n' "$face_sudo" >"$pamd/sudo"
+printf '%s\n%s\nauth include omarchy-lock-fido2\nauth include system-auth\n' "$face_sudo" "$fb" >"$pamd/sudo"
 rc=0; invoke_setup 2>"$test_tmp/lane.err" || rc=$?
 (( rc == 2 )) || fail "with face set up, FIDO2 setup stops with 2 when sudo includes existing plain omarchy-lock-fido2" "rc=$rc $(cat "$test_tmp/lane.err")"
 ! grep -q '^omarchy-pkg-add' "$calls" && [[ ! -s $stages && ! -e $authfile && $(cat "$pamd/omarchy-lock-fido2") == 'auth required pam_permit.so' ]] || fail "and installs, registers and writes nothing (sudo includes omarchy-lock-fido2)" "$(cat "$calls")"
@@ -967,3 +967,50 @@ invoke_setup 2>"$test_tmp/r14.err" || rc=$?
 grep -q key-unlock "$test_tmp/r14.err" || fail "FIDO2 setup explains the lock-only line with both flags" "$(cat "$test_tmp/r14.err")"
 pass "FIDO2 setup refuses key-unlock even beside key-fallback before installing or registering"
 # r14-fido2-end
+
+# r15-fido2-start
+# Regression (round 14, SN-4): the lock screen's key lane is not wanted on
+# the word of a lock-only line in sudo, in either order of its flags.
+(
+  source "$omarchy_tree/install/helpers/pam-stack.sh"
+  reset_run
+  printf '%s\n' "$lock_face" >"$pamd/omarchy-lock-face"
+  printf 'auth include system-auth\n' >"$pamd/polkit-1"
+  for words in 'key-fallback key-unlock' 'key-unlock key-fallback'; do
+    printf 'auth sufficient pam_faceauth.so socket=/run/faceauth/sock %s\nauth include system-auth\n' "$words" >"$pamd/sudo"
+    rc=0; pam_stack_wants_key_lane "$pamd/omarchy-lock-face" "$pamd/sudo" "$pamd/polkit-1" || rc=$?
+    (( rc == 1 )) || fail "a lock-only line wants no key lane ($words)" "rc=$rc"
+  done
+  printf '%s\nauth include system-auth\n' "$fb" >"$pamd/sudo"
+  pam_stack_wants_key_lane "$pamd/omarchy-lock-face" "$pamd/sudo" "$pamd/polkit-1" || fail "a key-fallback line still wants the key lane"
+)
+pass "a key-unlock line in sudo never asks for the lock screen's key lane"
+
+# Regression (round 14, 14-SN-1, 14-SC-1 and SX-1): without face, FIDO2
+# setup stops with 2 before installing or registering on a second key line
+# and on a stack with a line it does not know, and names the line.
+setup_refused() {
+  local service=$1 stack=$2 named=$3 rc=0 other=polkit-1
+  [[ $service == sudo ]] || other=sudo
+  reset_run
+  printf 'auth include system-auth\n' >"$pamd/$other"
+  printf '%s\n' "$stack" >"$pamd/$service"
+  invoke_setup 2>"$test_tmp/r15.err" || rc=$?
+  (( rc == 2 )) && ! grep -q '^omarchy-pkg-add' "$calls" && [[ ! -s $stages && ! -s $pamu_targets && ! -e $authfile && $(<"$pamd/$service") == "$stack" && $(<"$pamd/$other") == 'auth include system-auth' ]] ||
+    fail "FIDO2 setup changes neither file on '$named' in $service" "rc=$rc $(cat "$test_tmp/r15.err" "$calls")"
+  grep -qF "$pamd/$service" "$test_tmp/r15.err" && grep -qF "$named" "$test_tmp/r15.err" || fail "FIDO2 setup names $service and '$named'" "$(cat "$test_tmp/r15.err")"
+}
+: >"$pamd/pam_u2f.so"
+for service in sudo polkit-1; do
+  setup_refused "$service" "$u2f_sudo"$'\n'"$u2f_sudo userverification=1"$'\nauth include system-auth' "$u2f_sudo userverification=1 (a second key line)"
+  for odd in \
+    'auth [success=1 default=ignore] pam_succeed_if.so quiet user ingroup keyless' \
+    'auth include pam_u2f.so' \
+    'auth sufficient pam_unix.so try_first_pass likeauth nullok'; do
+    setup_refused "$service" "$odd"$'\nauth include system-auth' "$odd (line 1 "
+  done
+done
+rm -f "$pamd/pam_u2f.so"
+reset_run
+pass "without face, FIDO2 setup refuses a second key line or a line it does not know before installing or registering"
+# r15-fido2-end
