@@ -108,6 +108,22 @@
           root.serverCloses = false
           report("daemon-closing-stream-closes-window", !root.opened, "opened=" + root.opened)
         } },
+        // A malformed payload while a cancel waits behind a running word
+        // (round 16, 15-SN-1): it is refused, the session stays, and the
+        // cancel goes; the slow CLI refuses it, which closes the window.
+        { wait: 300, run: function() { root.open(JSON.stringify({ user: "slow" })) } },
+        { wait: 600, run: function() {
+          root.control("continue")
+          root.pressCancel()
+          var session = root.session
+          var threw = false
+          try { root.open('{"user":{"toString":1}}') } catch (e) { threw = true }
+          report("malformed-payload-keeps-session", threw && root.session === session && root.user === "slow" && root.opened && root.streamed && root.controlQueue.length === 1,
+            "threw=" + threw + " session=" + root.session + "/" + session + " queued=" + root.controlQueue.length)
+        } },
+        { wait: 3200, run: function() {
+          report("waiting-cancel-goes-after-malformed-payload", !root.opened, "opened=" + root.opened)
+        } },
         // A cancel still running when the window is hidden and opened again
         // (round 10, 8-X-17): its late failure must not close the new
         // session, and a cancel sent in the new one waits for it, then goes.

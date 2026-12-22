@@ -85,20 +85,36 @@ FaceAuthOverlay {
       console.log("omarchy faceauth: ignored a summon that does not carry the pending request's token")
       return
     }
+    // Every field is read and converted before anything is set (round 16,
+    // 15-SN-1): one that will not convert throws here, so a malformed
+    // payload is refused whole, never half applied.
+    var state = String(payload.state || "")
+    var message = String(payload.message || "")
+    var minutes = Number(payload.passwordless_minutes || 0)
+    var from = payload.caller || {}
+    var caller = {
+      verified: from.verified === true,
+      clipped: from.clipped === true,
+      command: String(from.command || ""),
+      who: String(from.who || ""),
+      via: String(from.via || ""),
+      kill_pid: Number(from.kill_pid || 0),
+      kill_ino: String(from.kill_ino || "")
+    }
     var fresh = !root.opened || token !== root.token
-    root.state = String(payload.state || "")
+    root.state = state
     // Pending states and refusals stay until a verdict, a button or Escape;
     // only an approval fades on its own. The long interval is a safety net for
     // a daemon that died mid-request.
     autoClose.interval = root.state === "approved" ? 700 : 300000
     autoClose.restart()
-    root.message = String(payload.message || "")
-    root.caller = payload.caller || {}
+    root.message = message
+    root.caller = caller
     // The rider and the face, as the daemon knows them. A payload that
     // changes the rider is a card the user has not read yet: the daemon
     // reads no nod until this window acknowledges it again.
-    var riderChanged = Number(payload.passwordless_minutes || 0) !== root.riderMinutes
-    root.riderMinutes = Number(payload.passwordless_minutes || 0)
+    var riderChanged = minutes !== root.riderMinutes
+    root.riderMinutes = minutes
     root.facePresent = payload.face_present === true
     root.keyArmed = payload.key_armed === true
     root.keyPin = payload.key_pin === true

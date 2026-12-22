@@ -28,7 +28,7 @@ assert(commands.length === 1 && commands[0] === '/usr/bin/faceauth', 'the only p
 assert(/"enrol-control", word/.test(qml), 'the buttons send enrol-control words')
 for (const w of ['continue', 'redo', 'cancel']) assert(new RegExp('root\\.control\\("' + w + '"\\)').test(qml), 'the window can send ' + w)
 
-assert(/root\.dotUx = Number\(t\.dot_x/.test(qml) && /root\.targetUx = Number\(t\.target_x/.test(qml), 'the dot and the target come from the daemon in ring units; the window does no mapping of its own')
+assert(/dotUx: Number\(t\.dot_x/.test(qml) && /targetUx: Number\(t\.target_x/.test(qml), 'the dot and the target come from the daemon in ring units; the window does no mapping of its own')
 assert(/readonly property real dotX: root\.dotUx \* root\.ringRadius/.test(qml), 'the dot is drawn at the daemon\'s position')
 assert(/ctx\.setLineDash/.test(qml), 'the target is a dashed circle')
 assert(/width: root\.ringRadius \* 0\.70/.test(qml), 'the target circle is drawn at the daemon\'s acceptance radius')
@@ -49,7 +49,7 @@ assert(/visible: root\.step === "welcome" \|\| root\.step === "bridge"/.test(qml
 // The window never outlives the session: a done or failed tick closes it
 // after its message, and the daemon closing the stream (a session that
 // ended without a tick, a daemon that went away) closes it too.
-assert(/if \(root\.step === "done" \|\| root\.step === "failed"\) doneTimer\.restart\(\)/.test(qml), 'a done or failed tick closes the window')
+assert(/if \(tick\.step === "done" \|\| tick\.step === "failed"\) doneTimer\.restart\(\)/.test(qml), 'a done or failed tick closes the window')
 assert(/onTriggered: root\.close\(\)/.test(qml), 'the timer closes it')
 assert(/else if \(root\.streamed\) \{[\s\S]*?if \(!doneTimer\.running\) root\.close\(\)/.test(qml), 'the stream closing closes the window unless a final tick already started the timer')
 assert(/root\.streamed = false\n\s*watch\.connected = false\n\s*watch\.connected = true/.test(qml), 'reopening resets the stream flag before the socket is re-armed')
@@ -82,6 +82,43 @@ for (const odd of ['null', 'not json']) {
 const read = {}
 readLine(read, '{"step":"hold","taken":2}')
 assert(read.step === 'hold' && read.taken === 2, 'and a tick still moves the window')
+
+// Regression (round 16, 15-SN-1 and 16-SN-2): a payload with a field that
+// will not convert is refused before the session moves on, and a stream line
+// that is not an object, or has such a field, is passed by whole.
+const stuck = { toString: 1 }
+for (const odd of [{ user: stuck }, { start: stuck }, { user: 'second', start: stuck }]) {
+  const root = { session: 4, user: 'someone', step: 'hold', message: 'as it was', opened: true, streamed: true }
+  const watch = { connected: true }
+  const was = JSON.stringify([root, watch])
+  let threw = false
+  try {
+    new Function('root', 'payloadJson', 'Quickshell', 'Commons', 'doneTimer', 'connectTimer', 'watch', openBody)(
+      root, JSON.stringify(odd), { env: () => 'someone' }, { I18n: { t: (key) => key } }, timer, timer, watch)
+  } catch (e) { threw = true }
+  assert(threw && JSON.stringify([root, watch]) === was, 'the payload ' + JSON.stringify(odd) + ' is refused and leaves the session as it is', JSON.stringify({ threw, root, watch }))
+}
+const oddLines = ['true', '7', '"text"', '[]', '[{"step":"path"}]', JSON.stringify({ result: 'failed', message: stuck }), JSON.stringify({ result: stuck })]
+for (const field of ['step', 'zone', 'size', 'distance', 'dot_x', 'dot_y', 'target_x', 'target_y', 'taken', 'wanted', 'message', 'round', 'round_no', 'round_of', 'seconds_left', 'read_slot'])
+  oddLines.push(JSON.stringify({ step: 'done', zone: 'left', [field]: stuck }))
+for (const odd of oddLines) {
+  const root = { step: 'path', message: 'as it was' }
+  let threw = null
+  try { readLine(root, odd) } catch (e) { threw = String(e) }
+  assert(threw === null && JSON.stringify(root) === '{"step":"path","message":"as it was"}', 'the stream line ' + odd + ' changes nothing', JSON.stringify({ threw, root }))
+}
+const whole = {}
+readLine(whole, JSON.stringify({
+  step: 'round', zone: 'left', face: true, size: 0.2, distance: 'near', dot_x: 0.1, dot_y: 0.2, target_x: 0.3, target_y: 0.4,
+  on_target: true, taken: 1, wanted: 2, message: 'm', round: 'read', round_no: 3, round_of: 5, seconds_left: 6, countdown: true, read_slot: 0,
+}))
+assertEqual(JSON.stringify(whole), JSON.stringify({
+  step: 'round', zone: 'left', face: true, size: 0.2, distance: 'near', dotUx: 0.1, dotUy: 0.2, targetUx: 0.3, targetUy: 0.4,
+  onTarget: true, taken: 1, wanted: 2, message: 'm', round: 'read', roundNo: 3, roundOf: 5, secondsLeft: 6, countdown: true, readSlot: 0,
+}), 'every field of a tick reaches the window')
+const ended = { step: 'path' }
+readLine(ended, '{"result":"busy"}')
+assertEqual(JSON.stringify(ended), '{"step":"path","message":"busy"}', 'a result line changes the message alone')
 JS
 
 # Regression (round 8, K-5 and 8-X-17), run offscreen on Enrol.qml's own
@@ -127,7 +164,7 @@ for mode in nodaemon daemon; do
     DBUS_SESSION_BUS_ADDRESS="unix:path=$enrol_tmp/no-bus" QT_QPA_PLATFORM=offscreen \
     quickshell -p "$cfg" --no-color >"$log" 2>&1 &
   enrol_pid=$!
-  for _ in $(seq 1 300); do
+  for _ in $(seq 1 450); do
     grep -q 'ENROLTEST DONE' "$log" && break
     kill -0 "$enrol_pid" 2>/dev/null || break
     sleep 0.1
@@ -140,6 +177,11 @@ for mode in nodaemon daemon; do
   grep -q 'ENROLTEST DONE' <<<"$results" && ! grep -q 'ENROLTEST FAIL' <<<"$results" ||
     fail "the enrollment window closes when the daemon is not there, and keeps the daemon's own closing otherwise ($mode)" "$(sed -n '1,80p' "$log")"
 done
+# Round 16 (15-SN-1): a cancel waiting behind a running word still goes when
+# a malformed payload comes in between.
+grep -A1 -x 'enrol-control continue --user slow' "$enrol_tmp/cli.log" | tail -n 1 | grep -qx 'enrol-control cancel --user slow' ||
+  fail "a cancel waiting to go still goes after a malformed payload" "$(cat "$enrol_tmp/cli.log")"
+pass "a cancel waiting to go still goes after a malformed payload"
 # Round 10 (8-X-17): the new session's cancel waited for the old one's to
 # exit, then went; the old session's cancel went first.
 grep -A1 -x 'enrol-control cancel --user slow' "$enrol_tmp/cli.log" | tail -n 1 | grep -qx 'enrol-control cancel --user accepts' ||

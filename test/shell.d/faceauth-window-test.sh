@@ -37,9 +37,9 @@ assert(/if \(root\.passwordlessMinutes\.length === 0 \|\| !root\.pending \|\| !r
 // always shows what the nod will grant, whoever armed it over the socket.
 assert(!/root\.passwordlessArmed = /.test(consent), 'the card never sets the armed minutes itself')
 assert(/readonly property string passwordlessArmed: root\.riderMinutes > 0 \? String\(root\.riderMinutes\) : ""/.test(consent), 'the armed minutes are read from the payload-driven riderMinutes')
-assert(/root\.riderMinutes = Number\(payload\.passwordless_minutes \|\| 0\)/.test(consent), 'open() reads the rider from payload.passwordless_minutes')
+assert(/var minutes = Number\(payload\.passwordless_minutes \|\| 0\)/.test(consent) && /root\.riderMinutes = minutes$/m.test(consent), 'open() reads the rider from payload.passwordless_minutes')
 assert(/root\.facePresent = payload\.face_present === true/.test(consent), 'open() reads the face from payload.face_present, true only when the daemon says so')
-assert(/var riderChanged = Number\(payload\.passwordless_minutes \|\| 0\) !== root\.riderMinutes/.test(consent), 'a payload that changes the rider is noticed')
+assert(/var riderChanged = minutes !== root\.riderMinutes/.test(consent), 'a payload that changes the rider is noticed')
 assert(/if \(token\.length > 0 && \(fresh \|\| riderChanged \|\| payload\.ack_wanted === true\)\) root\.answer\(\["--ack"\], ""\)/.test(consent), 'a changed rider is acknowledged afresh, so the daemon starts the dwell over')
 // Round 3's 3: the card coming back after the unlock is the same request
 // on screen, so it is not fresh; the daemon dropped its old acknowledgment
@@ -162,7 +162,7 @@ assert(/no_screen_share = true/.test(rule), 'the consent layer is kept out of sc
 const open = consent.match(/function open\(payloadJson\) \{([\s\S]*?)\n  \}/)
 assert(open, 'the window has an open function')
 assert(/if \(root\.pending && token !== root\.token\) \{[\s\S]*?return/.test(open[1]), 'while pending, a payload without the request token is ignored')
-assert(open[1].indexOf('root.state = String(payload.state') > open[1].indexOf('return'), 'nothing is applied before the token check')
+assert(/root\.state = state$/m.test(open[1]) && open[1].indexOf('root.state = state') > open[1].lastIndexOf('return'), 'nothing is applied before the token check')
 const fresh = open[1].match(/if \(fresh\) \{([\s\S]*?)\n    \}/)
 assert(fresh, 'a new token is handled as a fresh request')
 assert(/passwordField\.text = ""/.test(fresh[1]), 'a new request clears the password field')
@@ -339,6 +339,48 @@ assert(close && /if \(root\.pending\) root\.answer\(\["--dismiss"\], ""\)/.test(
     try { card.open(odd) } catch (e) { threw = String(e) }
     assert(threw === null && card.opened && card.token === 'C' && card.state === 'scanning', 'the payload ' + odd + ' leaves a pending card as it is', JSON.stringify({ threw, token: card.token, state: card.state }))
   }
+
+  // Regression (round 16, 15-SN-1): a payload with a field that will not
+  // convert is refused whole. The card, pending or idle, stays as it was,
+  // nothing is sent, and the next request is shown and acknowledged. Before
+  // the fix such a payload left an idle card pending and hidden, and the
+  // next request was turned away.
+  const stuck = { toString: 1 }
+  const malformed = {
+    token: { token: stuck },
+    state: { state: stuck },
+    message: { message: stuck },
+    passwordless_minutes: { passwordless_minutes: stuck },
+    'caller.command': { caller: { command: stuck } },
+    'caller.who': { caller: { who: stuck } },
+    'caller.via': { caller: { via: stuck } },
+    'caller.kill_pid': { caller: { kill_pid: stuck } },
+    'caller.kill_ino': { caller: { kill_ino: stuck } },
+  }
+  const refuses = (payload) => {
+    const was = JSON.stringify([card, autoClose.interval, sent.length])
+    let threw = false
+    try { card.open(JSON.stringify(payload)) } catch (e) { threw = true }
+    const is = JSON.stringify([card, autoClose.interval, sent.length])
+    return { ok: threw && is === was, detail: JSON.stringify({ threw, was, is }) }
+  }
+  let turn = 0
+  for (const [name, fields] of Object.entries(malformed)) {
+    const odd = { token: 'C', state: 'nod', message: 'new', face_present: true, waiting: true, ...fields }
+    let got = refuses(odd)
+    assert(got.ok, 'a pending card refuses whole a payload whose ' + name + ' will not convert', got.detail)
+    card.expire()
+    got = refuses({ ...odd, token: name === 'token' ? stuck : 'odd' })
+    assert(got.ok, 'an idle card refuses whole a payload whose ' + name + ' will not convert', got.detail)
+    const next = 'after-' + turn++
+    show(next, 'scanning')
+    assert(card.opened && card.token === next && sent.filter(s => s === '--ack <- ' + next).length === 1, 'and the request after it is shown and acknowledged once', JSON.stringify({ opened: card.opened, token: card.token, sent: sent.slice(-2) }))
+    card.expire()
+    show('C', 'scanning')
+  }
+  const from = { verified: true, clipped: true, command: '/usr/bin/true', who: 'someone', via: 'sudo', kill_pid: 4242, kill_ino: '77' }
+  card.open(JSON.stringify({ token: 'C', state: 'scanning', message: 'shown', passwordless_minutes: 15, caller: from }))
+  assert(JSON.stringify(card.caller) === JSON.stringify(from) && card.message === 'shown' && card.riderMinutes === 15, 'every field of a well-formed payload reaches the card', JSON.stringify(card))
 
   // Expiry is not a close: the daemon's next re-send of a live request
   // brings its card back.

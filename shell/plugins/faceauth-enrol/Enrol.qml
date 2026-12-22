@@ -88,11 +88,16 @@ FaceAuthOverlay {
   property var controlQueue: []
 
   function open(payloadJson) {
-    root.session++
     var payload = {}
     try { payload = JSON.parse(String(payloadJson || "{}")) || {} } catch (e) { payload = {} }
-    root.user = String(payload.user || Quickshell.env("USER") || "")
-    root.step = String(payload.start || "welcome")
+    // Both fields are converted before anything is set (round 16, 15-SN-1):
+    // one that will not convert throws here, so a malformed payload leaves
+    // the session on screen, and a cancel waiting to go, as they are.
+    var user = String(payload.user || Quickshell.env("USER") || "")
+    var start = String(payload.start || "welcome")
+    root.session++
+    root.user = user
+    root.step = start
     root.message = Commons.I18n.t("faceEnroll.welcome")
     // A done or failed tick from the last session must not close this one.
     doneTimer.stop()
@@ -190,30 +195,38 @@ FaceAuthOverlay {
     }
     parser: SplitParser {
       onRead: line => {
-        var t = {}
-        try { t = JSON.parse(String(line)) } catch (e) { return }
-        if (!t) return
-        if (t.result) { root.message = String(t.message || t.result); return }
-        root.step = String(t.step || "")
-        root.zone = String(t.zone || "")
-        root.face = !!t.face
-        root.size = Number(t.size || 0)
-        root.distance = String(t.distance || "far")
-        root.dotUx = Number(t.dot_x || 0)
-        root.dotUy = Number(t.dot_y || 0)
-        root.targetUx = Number(t.target_x || 0)
-        root.targetUy = Number(t.target_y || 0)
-        root.onTarget = !!t.on_target
-        root.taken = Number(t.taken || 0)
-        root.wanted = Number(t.wanted || 0)
-        root.message = String(t.message || "")
-        root.round = String(t.round || "")
-        root.roundNo = Number(t.round_no || 0)
-        root.roundOf = Number(t.round_of || 0)
-        root.secondsLeft = Number(t.seconds_left || 0)
-        root.countdown = !!t.countdown
-        root.readSlot = (t.read_slot === null || t.read_slot === undefined) ? -1 : Number(t.read_slot)
-        if (root.step === "done" || root.step === "failed") doneTimer.restart()
+        // A line is read whole before anything is set (round 16, 15-SN-1 and
+        // 16-SN-2): one that is not an object, or has a field that will not
+        // convert, is passed by.
+        var tick = {}
+        try {
+          var t = JSON.parse(String(line))
+          if (!t || typeof t !== "object" || Array.isArray(t)) return
+          if (t.result) tick = { message: String(t.message || t.result) }
+          else tick = {
+            step: String(t.step || ""),
+            zone: String(t.zone || ""),
+            face: !!t.face,
+            size: Number(t.size || 0),
+            distance: String(t.distance || "far"),
+            dotUx: Number(t.dot_x || 0),
+            dotUy: Number(t.dot_y || 0),
+            targetUx: Number(t.target_x || 0),
+            targetUy: Number(t.target_y || 0),
+            onTarget: !!t.on_target,
+            taken: Number(t.taken || 0),
+            wanted: Number(t.wanted || 0),
+            message: String(t.message || ""),
+            round: String(t.round || ""),
+            roundNo: Number(t.round_no || 0),
+            roundOf: Number(t.round_of || 0),
+            secondsLeft: Number(t.seconds_left || 0),
+            countdown: !!t.countdown,
+            readSlot: (t.read_slot === null || t.read_slot === undefined) ? -1 : Number(t.read_slot)
+          }
+        } catch (e) { return }
+        for (var name in tick) root[name] = tick[name]
+        if (tick.step === "done" || tick.step === "failed") doneTimer.restart()
       }
     }
   }
