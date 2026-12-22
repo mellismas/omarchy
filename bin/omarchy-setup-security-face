@@ -376,7 +376,9 @@ setup_face() {
   # root: as the user, the sensor's node is root-only once the udev rule holds.
   local stopped="The face models were not downloaded. 'omarchy remove security face' takes the face authentication package off again."
   doctor=$(sudo faceauth doctor --json) || true
-  camera_row() { jq -r --arg id "$1" '.[] | select(.id == $id) | "\(.status) \(.detail)"' <<<"$doctor" 2>/dev/null; }
+  # An answer jq cannot read has no row, and the message below says so; without
+  # the `|| true`, set -e would end setup here without a word.
+  camera_row() { jq -r --arg id "$1" '.[] | select(.id == $id) | "\(.status) \(.detail)"' <<<"$doctor" 2>/dev/null || true; }
   ir_row=$(camera_row camera.ir)
   illuminator_row=$(camera_row camera.illuminator)
   if [[ $ir_row != pass* ]]; then

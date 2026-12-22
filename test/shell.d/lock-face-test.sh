@@ -241,6 +241,20 @@ assertEqual(model.cadenceSeconds(shipped, true, ''), 5.0, 'on battery with no pr
 assertEqual(model.cadenceSeconds(shipped, true, 'custom'), 5.0, 'on battery with an unknown profile the balanced entry applies')
 assertEqual(model.cadenceSeconds(null, true, 'power-saver'), 8.0, 'without a table the shipped one applies')
 assertEqual(model.parseProbe(reply({})).cadence, null, 'a reply without `cadence` brings no table')
+// Regression (round 17, 15-SN-1): a field that will not convert is unusable,
+// never an error out of the probe's handler.
+for (const stuck of [{ toString: 1 }, [{ toString: 1 }], {}, [], true, null]) {
+  let got = null
+  try { got = model.parseProbe(reply({ face_px: stuck, cadence: { ac: stuck, balanced: 4 } })) } catch (e) { got = { threw: String(e) } }
+  assertEqual(got.facePx, 0, 'a face_px of ' + JSON.stringify(stuck) + ' reads as 0')
+  assertDeepEqual(got.cadence, { ac: 2, performance: 3, balanced: 4, 'power-saver': 8 }, 'a cadence entry of ' + JSON.stringify(stuck) + ' takes the shipped value')
+  assertEqual(model.probeAction(got), 'scan', 'and the face beside a ' + JSON.stringify(stuck) + ' still starts the scan')
+}
+assertDeepEqual(
+  model.parseProbe(reply({ cadence: { ac: 4294967.296, performance: 2147484, balanced: 1e300, 'power-saver': 2147483 } })).cadence,
+  { ac: 2, performance: 3, balanced: 5, 'power-saver': 2147483 },
+  'an entry too long for the timer\'s int milliseconds keeps the shipped value'
+)
 assertDeepEqual(
   model.parseProbe(reply({ cadence: { ac: 1.5, performance: 2.5, balanced: 4, 'power-saver': 12 } })).cadence,
   { ac: 1.5, performance: 2.5, balanced: 4, 'power-saver': 12 },
@@ -377,6 +391,10 @@ h.scope.batteryService.activePowerProfile = 'power-saver'
 assertEqual(h.probeInterval(), 12000, 'the daemon\'s table is used once a reply brings it, and a reply without one keeps it')
 h.scope.UPower.onBattery = false
 assertEqual(h.probeInterval(), 1500, 'and on AC its `ac` entry applies')
+h.scope.handleProbeReply(reply({ face: true, face_px: { toString: 1 }, cadence: { ac: { toString: 1 } } }))
+assertEqual(h.probeInterval(), 2000, 'a reply with fields that will not convert is handled, its `ac` entry the shipped one')
+h.scope.handleProbeReply(reply({ face: false, cadence: { ac: 4294967.296 } }))
+assertEqual(h.probeInterval(), 2000, 'and an entry the timer cannot hold never makes the interval zero')
 
 // The unlock boundary. A face attempt opens the screen on exactly one
 // outcome, PamResult.Success, judged in handleFaceFinished and nowhere else.

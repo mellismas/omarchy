@@ -215,6 +215,8 @@ case "${1:-}" in
     # row and still prints every row, so the stub does the same.
     # TEST_DOCTOR=ir-capture-fail: the IR capture node still locked once
     # its rule is gone (removal reads this row).
+    # TEST_DOCTOR=raw:TEXT: TEXT instead of the rows.
+    [[ ${TEST_DOCTOR:-pass} == raw:* ]] && { printf '%s\n' "${TEST_DOCTOR#raw:}"; exit 1; }
     ir=pass; illuminator=pass; capture=info; capture_detail="left open"; rc=0
     [[ ${TEST_DOCTOR:-pass} == ir-fail ]] && { ir=fail; rc=1; }
     [[ ${TEST_DOCTOR:-pass} == illuminator-warn ]] && illuminator=warn
@@ -419,6 +421,19 @@ grep -q 'cannot open the infrared camera' "$out" || fail "setup names the camera
 grep -q 'The face models were not downloaded' "$out" || fail "setup says the models were not downloaded" "$(cat "$out")"
 [[ ! -e $pamd/omarchy-lock-face ]] || fail "setup writes no PAM service when the daemon cannot open the camera"
 pass "setup stops before the models download and enrollment when the daemon cannot open the camera"
+
+# Regression (round 17, 17-N-1): an answer from doctor that is not its list of
+# rows ends setup with the same message, never without a word.
+for answer in 'faceauth: daemon not running' null '{"result":"error","message":"camera busy"}' '[7]' ''; do
+  rm -f "$pamd/omarchy-lock-face"
+  status=0
+  doctor="raw:$answer" run_script "$setup" present ok match || status=$?
+  (( status == 1 )) || fail "setup stops with its own status when doctor answers '$answer'" "$status: $(cat "$out")"
+  grep -q 'camera.ir: no answer from faceauth doctor' "$out" && grep -q 'The face models were not downloaded' "$out" ||
+    fail "setup says why it stopped when doctor answers '$answer'" "$(cat "$out")"
+  ! grep -q 'omarchy-faceauth-models' "$calls" || fail "setup installs no models when doctor answers '$answer'" "$(cat "$calls")"
+done
+pass "setup says why it stops when doctor's answer cannot be read"
 
 # A machine where an earlier setup stopped at the check keeps the daemon
 # package; once the check passes, setup adds only the models.

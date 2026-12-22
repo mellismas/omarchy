@@ -11,6 +11,16 @@ function defaultCadence() {
 // camera and its illuminator, and a daemon that answers at once would spin.
 var MIN_CADENCE_SECONDS = 1.0
 
+// The probe's Timer counts milliseconds in an int. A longer entry would wrap
+// round to a zero or negative interval, so it is unusable.
+var MAX_CADENCE_SECONDS = 2147483
+
+// VALUE as a number, or NaN when it is neither a number nor text: JSON can
+// hold an object Number() throws on ({"toString": 1}).
+function numberFrom(value) {
+  return typeof value === "number" || typeof value === "string" ? Number(value) : NaN
+}
+
 // The table from a reply, each entry a positive number of seconds; a missing
 // or unusable entry takes the shipped value. Null when the reply has none.
 function cadenceFrom(value) {
@@ -18,8 +28,8 @@ function cadenceFrom(value) {
   var shipped = defaultCadence()
   var table = {}
   for (var key in shipped) {
-    var seconds = Number(value[key])
-    table[key] = isFinite(seconds) && seconds > 0 ? Math.max(seconds, MIN_CADENCE_SECONDS) : shipped[key]
+    var seconds = numberFrom(value[key])
+    table[key] = seconds > 0 && seconds <= MAX_CADENCE_SECONDS ? Math.max(seconds, MIN_CADENCE_SECONDS) : shipped[key]
   }
   return table
 }
@@ -52,7 +62,7 @@ function parseProbe(text) {
     scannable: !("scannable" in info) || info.scannable === true,
     likely: !("likely" in info) || info.likely === true,
     attentive: !("attentive" in info) || info.attentive === true,
-    facePx: Number(info.face_px || 0),
+    facePx: numberFrom(info.face_px) || 0,
     cadence: cadenceFrom(info.cadence)
   }
 }
