@@ -971,7 +971,8 @@ mkdir -p "$kms/bin"
 source "$ROOT/install/provisioning/setup-form.sh"
 source "$ROOT/install/provisioning/kmscon.sh"
 
-[[ $(omarchy_keymap_xkb us) == "us pc105+inet - terminate:ctrl_alt_bksp" ]] || fail "a US keymap types US in kmscon" "$(omarchy_keymap_xkb us)"
+# systemd 262.3 names the US row's model pc105, older ones pc105+inet: the same keys.
+[[ $(omarchy_keymap_xkb us) =~ ^us\ pc105(\+inet)?\ -\ terminate:ctrl_alt_bksp$ ]] || fail "a US keymap types US in kmscon" "$(omarchy_keymap_xkb us)"
 [[ $(omarchy_keymap_xkb de-latin1-nodeadkeys) == "de pc105 nodeadkeys terminate:ctrl_alt_bksp" ]] ||
   fail "kmscon types the layout systemd pairs with a keymap" "$(omarchy_keymap_xkb de-latin1-nodeadkeys)"
 [[ $(omarchy_keymap_xkb cz) == "cz,us - qwerty, grp:shifts_toggle,grp_led:scroll" ]] ||
