@@ -1,0 +1,45 @@
+  // ---- the scenario (test/shell.d/polkit-test.sh) ----
+  property var steps: []
+  property int at: 0
+  function report(name, ok, detail) { console.log("POLKITTEST " + (ok ? "ok " : "FAIL ") + name + (detail ? " :: " + detail : "")) }
+  // Each step rewrites a stack in the scratch directory (a write of its
+  // own, as an admin's edit would be), then runs one request's refresh.
+  Process {
+    id: writer
+    onExited: root.check()
+  }
+  function next() {
+    if (root.at >= root.steps.length) { console.log("POLKITTEST DONE"); Qt.quit(); return }
+    var s = root.steps[root.at]
+    writer.command = ["sh", "-c", "printf '%b' \"$1\" >\"$2\"", "sh", s.text, "@CONFDIR@/" + s.file]
+    writer.running = true
+  }
+  function check() {
+    var s = root.steps[root.at]
+    root.at++
+    var started = Date.now()
+    root.refreshPamConfig()
+    var ms = Date.now() - started
+    root.report(s.name, root.faceConfigured === s.face && root.fingerprintConfigured === !!s.fp && ms < 1000,
+      "face=" + root.faceConfigured + " fingerprint=" + root.fingerprintConfigured + " ms=" + ms)
+    Qt.callLater(root.next)
+  }
+  Timer {
+    interval: 300
+    running: true
+    onTriggered: {
+      var consent = "auth [success=done auth_err=die default=ignore] pam_faceauth.so socket=/run/faceauth/sock consent\\n"
+      root.steps = [
+        { name: "an included stack without the consent line", file: "child", text: "auth required pam_unix.so\\n", face: false },
+        { name: "the included stack gains it: the next request sees it", file: "child", text: consent, face: true },
+        { name: "and loses it again: the next request sees that too", file: "child", text: "auth required pam_unix.so\\n", face: false },
+        { name: "the included stack gains a fingerprint line", file: "child", text: "auth sufficient pam_fprintd.so\\n", face: false, fp: true },
+        { name: "polkit-1 itself, read again at the same path", file: "polkit-1", text: consent + "auth include child\\n", face: true, fp: true },
+        { name: "a 16-deep include-and-substack chain reads each stack once", file: "polkit-1", text: "auth include n2\\nauth substack n2\\n", face: true },
+        { name: "a FIFO include counts as not configured, at once", file: "polkit-1", text: consent + "auth include fifo\\n", face: false },
+        { name: "a directory include counts as not configured", file: "polkit-1", text: consent + "auth include dir\\n", face: false },
+        { name: "a line off the allowlist counts as not configured", file: "polkit-1", text: consent + "auth [success=ok\\\\] pam_unix.so\\n", face: false }
+      ]
+      root.next()
+    }
+  }

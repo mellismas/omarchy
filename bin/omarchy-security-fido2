@@ -7,8 +7,11 @@
 set -e
 set -o pipefail
 
+source "$OMARCHY_PATH/install/helpers/pam-stack.sh"
+
 authdir=/etc/fido2
 authfile=/etc/fido2/fido2
+lock_pam=/etc/pam.d/omarchy-lock-fido2
 
 check_fido2_hardware() {
   tokens=$(fido2-token -L 2>/dev/null)
@@ -19,32 +22,181 @@ check_fido2_hardware() {
   return 0
 }
 
-setup_pam_config() {
-  # Configure sudo
-  if ! grep -q pam_u2f.so /etc/pam.d/sudo; then
-    echo "Configuring sudo for FIDO2 authentication..."
-    sudo sed -i '1i auth    sufficient pam_u2f.so cue authfile=/etc/fido2/fido2' /etc/pam.d/sudo
+# With face set up, the key line is the face daemon's own key-fallback
+# line, right below the face line: every use of the key then goes through
+# the daemon, which asks the key on the card, on this line and on the lock
+# screen, one at a time and never for a request nobody can see. Without
+# face it is the pam_u2f line, first (below a leading #%PAM-1.0 header), as
+# Omarchy has always written it. A pam_u2f line setup did not write stays
+# where it is, and the daemon then offers the key nowhere
+# (install/helpers/pam-stack.sh; faceauth doctor says why).
+write_u2f_line() {
+  local file=$1 name=$2
+  pam_stack_needed "$file" fido2 "" || return 0
+  if pam_stack_has_line "$file" pam_faceauth consent; then
+    echo "Configuring $name to take the key through face authentication..."
+  elif pam_stack_has_line "$file" pam_u2f; then
+    echo "Moving the FIDO2 line in $name into place..."
+  else
+    echo "Configuring $name for FIDO2 authentication..."
   fi
+  if ! pam_stack_place "$file" fido2 ""; then
+    echo -e "\e[31mThe $name configuration could not be changed as intended and was left as it was.\e[0m"
+    return 1
+  fi
+}
 
-  # Configure polkit
-  if [[ -f /etc/pam.d/polkit-1 ]] && ! grep -q 'pam_u2f.so' /etc/pam.d/polkit-1; then
-    echo "Configuring polkit for FIDO2 authentication..."
-    sudo sed -i '1i auth      sufficient pam_u2f.so cue authfile=/etc/fido2/fido2' /etc/pam.d/polkit-1
-  elif [[ ! -f /etc/pam.d/polkit-1 ]]; then
-    echo "Creating polkit configuration with FIDO2 authentication..."
-    sudo tee /etc/pam.d/polkit-1 >/dev/null <<'EOF'
-auth      sufficient pam_u2f.so cue authfile=/etc/fido2/fido2
+# The lock screen takes the key through the face daemon, never through a
+# pam_u2f stack of its own: its key lane, omarchy-lock-fido2, is the
+# daemon's key-unlock line, written only when face authentication is set up
+# and the key goes through the daemon (install/helpers/pam-stack.sh). The
+# daemon asks the key for what sudo's key line asks, user verification
+# included, only while the session is locked, and keeps the face window and
+# the stacks' key lines off the key meanwhile, so a touch while locked can
+# only unlock. A line that asks for the key's PIN gets no lane: the lock
+# screen has no PIN field.
+setup_lock_pam() {
+  local extras status=0
+  if [[ ! -f /etc/pam.d/omarchy-lock-face ]]; then
+    echo "The lock screen keeps to its other ways in: it takes the key through face authentication, which is not set up."
+  fi
+  pam_stack_key_lane /etc/pam.d/omarchy-lock-fido2 /etc/pam.d/omarchy-lock-face /etc/pam.d/sudo /etc/pam.d/polkit-1 || status=$?
+  if (( status == 2 )); then
+    echo -e "\e[31mThe lock screen's key lane could not be changed as intended.\e[0m"
+    return 1
+  fi
+  if [[ ! -f /etc/pam.d/omarchy-lock-fido2 ]]; then
+    if [[ -f /etc/pam.d/omarchy-lock-face ]]; then
+      echo "The lock screen keeps to its other ways in: a FIDO2 line setup did not write reads the key outside face authentication (faceauth doctor says which)."
+    fi
+    return 0
+  fi
+  (( status == 0 )) && echo "Configuring the lock screen to take the key through face authentication..."
+  # The daemon decides at each lock, from sudo's line as it stands then;
+  # say now what it will decide from the line as it stands today.
+  if ! extras=$(pam_stack_u2f_extras /etc/pam.d/sudo); then
+    echo "The lock screen will not offer the key while sudo has $extras."
+  elif [[ $extras == *pinverification=1* ]]; then
+    echo "The lock screen will not offer the key while your FIDO2 line asks for its PIN: the lock screen has no PIN field."
+  fi
+  return 0
+}
+
+# Created whole when polkit has no file of its own (it runs the vendor
+# stack then), under the PAM edit lock, unless one appeared meanwhile.
+fido2_polkit_stack='auth      sufficient pam_u2f.so cue authfile=/etc/fido2/fido2
 auth      include system-auth
 
 account   include system-auth
 password  include system-auth
-session   include system-auth
-EOF
+session   include system-auth'
+
+# Every check this setup makes of the stacks, run before anything is
+# installed, registered or written (setup_fido2), and again right before
+# the stacks are written (setup_pam_config). First the allowlist
+# (pam_stack_check in install/helpers/pam-stack.sh): sudo, polkit-1, and
+# every stack either includes, must be plain lines libpam and these edits
+# read alike; where polkit has no file of its own, the stack setup would
+# create is checked the same way, with the stacks it would include. Then
+# no stack either includes may hold a pam_faceauth or pam_u2f line, which
+# no edit here would see or change. Then, with face set up, the key line
+# must be one the face daemon's key-fallback line can carry over exactly,
+# as face setup requires; without face, stock Omarchy's own rules stand.
+# Last, the change itself is made to sudo and polkit-1 as a pair without
+# writing anything, exactly as the write step would make it, and the
+# stacks as they would stand are checked again (pam_stack_pair_problem in
+# install/helpers/pam-stack.sh): a polkit-1 that includes sudo, a sudo that
+# includes polkit-1, or a key line render cannot carry stops here, before
+# the packages; with face set up, the lock screen's key lane is checked as
+# a new stack too, with system-local-login and every stack it includes.
+# Any of these stops setup with status 2, with the stack named, before
+# anything changes.
+check_key_lines() {
+  local file problems status
+  for file in /etc/pam.d/sudo /etc/pam.d/polkit-1; do
+    if [[ $file == */polkit-1 && ! -e $file && ! -L $file ]]; then
+      if problems=$(pam_stack_new_problem "$file" "$fido2_polkit_stack"); then
+        echo -e "\e[31mpolkit-1 cannot be created by this setup: a stack it would include cannot be read as libpam reads it, or holds a pam_faceauth or pam_u2f line:\e[0m" >&2
+        printf '  %s\n' "$problems" >&2
+        echo "Make each stack it would include (system-auth) a readable regular file of plain lines, with no pam_faceauth or pam_u2f line; then run this setup again." >&2
+        exit 2
+      fi
+      continue
+    fi
+    if ! problems=$(pam_stack_check "$file" 2>&1); then
+      echo -e "\e[31m${file##*/}, or a stack it includes, is not one this setup can read as libpam reads it:\e[0m" >&2
+      printf '  %s\n' "$problems" >&2
+      echo "Keep every line of $file, and of each stack it includes, to the plain forms: no backslash, no bracket outside one [code=action ...] control, no # partway through a line, and includes by bare name or absolute path of a readable regular file, with no loop; then run this setup again." >&2
+      exit 2
+    fi
+    if problems=$(pam_stack_included_problem "$file"); then
+      echo -e "\e[31m${file##*/}, or a stack it includes, cannot be changed by this setup:\e[0m" >&2
+      printf '  %s\n' "$problems" >&2
+      echo "Make each stack $file includes a readable regular file, and keep pam_faceauth and pam_u2f lines out of them (setup writes those in $file itself); then run this setup again." >&2
+      exit 2
+    fi
+  done
+  for file in /etc/pam.d/sudo /etc/pam.d/polkit-1; do
+    status=0
+    pam_stack_has_line "$file" pam_faceauth consent || status=$?
+    (( status == 1 )) && continue
+    # A stack it cannot tell about stops setup even when the second reading
+    # finds nothing.
+    if problems=$(pam_stack_key_problem "$file") || (( status == 2 )); then
+      [[ -n $problems ]] || problems="$file (it, or a stack it includes, could not be read)"
+      if (( status == 2 )); then
+        echo -e "\e[31m${file##*/} cannot be read as a stack this setup can change:\e[0m" >&2
+        printf '  %s\n' "$problems" >&2
+        echo "Make $file, and each stack its auth lines include, a regular file, readable, with no line continued by a backslash; then run this setup again." >&2
+        exit 2
+      fi
+      echo -e "\e[31m${file##*/} has a FIDO2 line face authentication cannot take over:\e[0m" >&2
+      printf '  %s\n' "$problems" >&2
+      echo "Edit it in $file to Omarchy's own form (auth sufficient pam_u2f.so cue authfile=/etc/fido2/fido2, with only pinverification= and userverification= besides) and keep a single key line, or run Remove > Security > Fido2 first; then run this setup again." >&2
+      exit 2
+    fi
+  done
+  # Decide whether the lock screen keeps its key lane from the new stacks.
+  local create=""
+  [[ -e /etc/pam.d/polkit-1 || -L /etc/pam.d/polkit-1 ]] || create=$fido2_polkit_stack
+  if problems=$(pam_stack_pair_problem /etc/pam.d/sudo fido2 "" /etc/pam.d/polkit-1 fido2 "" "$create" \
+    --key-lane "$lock_pam" /etc/pam.d/omarchy-lock-face); then
+    echo -e "\e[31mThis setup cannot change sudo and polkit-1 together as it would change them, or write the lock screen's key lane:\e[0m" >&2
+    printf '  %s\n' "$problems" >&2
+    echo "Keep sudo and polkit-1 from including each other, keep each key line to one this setup can carry over, and make every stack the key lane includes (system-local-login, and the stacks it includes) a readable regular file of plain lines; then run this setup again." >&2
+    exit 2
   fi
+}
+
+setup_pam_config() {
+  check_key_lines
+
+  # Configure sudo
+  write_u2f_line /etc/pam.d/sudo sudo
+
+  # Configure polkit
+  if [[ -f /etc/pam.d/polkit-1 ]]; then
+    write_u2f_line /etc/pam.d/polkit-1 polkit
+  else
+    echo "Creating polkit configuration with FIDO2 authentication..."
+    local status=0
+    pam_stack_create /etc/pam.d/polkit-1 "$fido2_polkit_stack" fido2 "" || status=$?
+    if (( status == 2 )); then
+      echo -e "\e[31mThe polkit configuration could not be created as intended.\e[0m"
+      return 1
+    fi
+  fi
+
+  # Configure the lock screen
+  setup_lock_pam
 }
 
 setup_fido2() {
   echo -e "\e[32mSetting up FIDO2 device for authentication.\n\e[0m"
+
+  # Every stack check first: nothing is installed, registered or written
+  # for stacks this setup would then refuse to change.
+  check_key_lines
 
   # Install required packages
   echo "Installing required packages..."
@@ -136,10 +288,12 @@ setup_fido2() {
   # Configure PAM
   setup_pam_config
 
-  # Test with sudo
+  # Test with sudo, for real: the setup's own sudo calls above leave a
+  # timestamp that would pass this test without asking anything.
   echo -e "\nTesting FIDO2 authentication with sudo..."
   echo -e "Touch your FIDO2 key when prompted.\n"
 
+  sudo -k
   if sudo echo "FIDO2 authentication test successful"; then
     echo -e "\e[32m\nPerfect! FIDO2 authentication is now configured.\e[0m"
     echo "You can use your FIDO2 key for sudo and polkit authentication."
@@ -148,23 +302,92 @@ setup_fido2() {
   fi
 }
 
+# A removal that stops says which key lines still sign in, by file and line.
+say_still_on() {
+  local lines
+  lines=$(pam_stack_active_lines fido2 /etc/pam.d/sudo /etc/pam.d/polkit-1)
+  [[ -n $lines ]] || return 0
+  echo -e "\e[31mSecurity key login is still on:\e[0m" >&2
+  sed 's/^/  /' <<<"$lines" >&2
+}
+
+# Every active FIDO2 line goes, in one step per stack, and sudo's face line
+# goes back to plain `sufficient` with no FIDO2 line left for it to jump
+# over (install/helpers/pam-stack.sh).
+remove_u2f_lines() {
+  local file=$1 name=$2
+  pam_stack_needed "$file" unfido2 "" || return 0
+  echo "Removing FIDO2 authentication from $name..."
+  if ! pam_stack_place "$file" unfido2 ""; then
+    echo -e "\e[31mThe $name configuration could not be changed as intended and was left as it was.\e[0m"
+    return 1
+  fi
+}
+
 remove_pam_config() {
   # Remove from sudo
-  if grep -q pam_u2f.so /etc/pam.d/sudo; then
-    echo "Removing FIDO2 authentication from sudo..."
-    sudo sed -i '/pam_u2f\.so/d' /etc/pam.d/sudo
-  fi
+  remove_u2f_lines /etc/pam.d/sudo sudo || { say_still_on; return 1; }
 
   # Remove from polkit
-  if [[ -f /etc/pam.d/polkit-1 ]] && grep -Fq 'pam_u2f.so' /etc/pam.d/polkit-1; then
-    echo "Removing FIDO2 authentication from polkit..."
-    sudo sed -i '/pam_u2f\.so/d' /etc/pam.d/polkit-1
+  if [[ -f /etc/pam.d/polkit-1 ]]; then
+    remove_u2f_lines /etc/pam.d/polkit-1 polkit || { say_still_on; return 1; }
+  fi
+
+  # Remove from the lock screen: its key lane shows only while this exists
+  if [[ -e $lock_pam || -L $lock_pam ]]; then
+    echo "Removing FIDO2 authentication from the lock screen..."
+    if ! pam_stack_remove "$lock_pam"; then
+      echo -e "\e[31mThe lock screen's key lane could not be removed.\e[0m"
+      return 1
+    fi
+  fi
+}
+
+# Removal changes sudo's and polkit's own stacks, never one they include:
+# an included stack serves every service that includes it. Both stacks
+# are checked in full before either changes: each must pass the allowlist
+# (pam_stack_check in install/helpers/pam-stack.sh) with every stack it
+# includes, and no stack either includes may hold a FIDO2 line (which
+# --active counts) or any other line of a module these edits manage.
+# Anything else stops removal before anything changes, with the stack
+# named, so --disable never writes sudo and then stops at polkit-1, and
+# never says FIDO2 is gone while --active still finds it.
+check_included_key_lines() {
+  local file problem
+  for file in /etc/pam.d/sudo /etc/pam.d/polkit-1; do
+    [[ $file == */polkit-1 && ! -e $file && ! -L $file ]] && continue
+    if ! problem=$(pam_stack_check "$file" 2>&1); then
+      echo -e "\e[31mFIDO2 authentication was not removed: ${file##*/}, or a stack it includes, is not one removal can read as libpam reads it.\e[0m" >&2
+      printf '  %s\n' "$problem" >&2
+      echo "Keep every line of it to the plain forms (no backslash, no bracket outside one [code=action ...] control, no # partway through a line, includes of readable regular files with no loop); then run this again." >&2
+      say_still_on
+      exit 1
+    fi
+    if problem=$(pam_stack_included_problem "$file"); then
+      echo -e "\e[31mFIDO2 authentication was not removed: ${file##*/} includes a stack removal does not change.\e[0m" >&2
+      printf '  %s\n' "$problem" >&2
+      echo "Take the line out of that stack by hand (it serves every service that includes it), or make it readable; then run this again." >&2
+      say_still_on
+      exit 1
+    fi
+  done
+  # Then the removal itself, made to both stacks as a pair without writing,
+  # exactly as remove_pam_config makes it (pam_stack_pair_problem): a
+  # polkit-1 the change would leave empty, say, stops here, before sudo is
+  # written.
+  if problem=$(pam_stack_pair_problem /etc/pam.d/sudo unfido2 "" /etc/pam.d/polkit-1 unfido2 "" "" "$lock_pam" ""); then
+    echo -e "\e[31mFIDO2 authentication was not removed: sudo and polkit-1 cannot both be changed as intended.\e[0m" >&2
+    printf '  %s\n' "$problem" >&2
+    echo "Keep a line of its own in each stack besides the FIDO2 line (polkit-1's vendor stack includes system-auth), and keep sudo and polkit-1 from including each other; then run this again. Where the line named is one Omarchy did not write, take the FIDO2 line out of that file by hand instead." >&2
+    say_still_on
+    exit 1
   fi
 }
 
 remove_fido2() {
   echo -e "\e[32mRemoving FIDO2 device from authentication.\n\e[0m"
 
+  check_included_key_lines
   remove_pam_config
 
   # -d follows symlinks, so a dangling link at /etc/fido2 would survive this and
@@ -181,10 +404,18 @@ remove_fido2() {
   echo -e "\e[32mFIDO2 authentication has been completely removed.\e[0m"
 }
 
-case "${1:-}" in
---active) grep -q pam_u2f.so /etc/pam.d/sudo ;;
---disable) remove_fido2 ;;
-"") setup_fido2 ;;
+# No argument sets FIDO2 up; exactly one of --active and --disable does
+# that. Anything else, an empty argument included, is refused before
+# anything runs.
+case "$#:${1:-}" in
+1:--active)
+  # With face set up, sudo's key line is the face service's key-fallback
+  # line rather than pam_u2f's (install/helpers/pam-stack.sh). Exits 0 for
+  # active, 1 for not, and 2 for a stack it cannot tell about.
+  pam_stack_has_fido2 /etc/pam.d/sudo
+  ;;
+1:--disable) remove_fido2 ;;
+0:) setup_fido2 ;;
 *)
   echo "Usage: omarchy-security-fido2 [--active|--disable]" >&2
   exit 2

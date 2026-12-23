@@ -55,6 +55,9 @@ Item {
   property bool errorFlash: false
   // pam_fprintd appears in the polkit PAM stack (a sensor is enrolled).
   property bool fingerprintConfigured: false
+  // pam_faceauth with consent is in the stack: the face daemon's own window
+  // handles the request, and this dialog only appears once PAM wants a password.
+  property bool faceConfigured: false
   // Lid shut right now — the reader is physically unreachable, so we fall back
   // to the password even when a sensor is enrolled. Refreshed per request.
   property bool laptopClosed: false
@@ -66,7 +69,17 @@ Item {
   // Drives waiting their turn, as { device, label }: one card at a time.
   property var driveQueue: []
 
-  readonly property bool dialogVisible: (polkitAgent.isActive && !dismissed) || driveDevice !== ""
+  // The stack runs fingerprint before face, so with a reader in reach PAM
+  // waits on it first, and the face step has begun only once pam_faceauth
+  // asks its cookie question. Until then the reader's prompt is the one shown.
+  property bool faceAsked: false
+  readonly property bool fingerprintPending: fingerprintConfigured && !laptopClosed && !faceAsked
+  readonly property bool faceMode: faceConfigured && agentActive && !fingerprintPending && !responseRequired && !submitted && !errorFlash
+  // Set when a face refusal is being turned into a cancel: polkit asks for a
+  // password in the instant before the cancel lands, and the dialog must not
+  // flash for that.
+  property bool refusing: false
+  readonly property bool dialogVisible: (agentActive && !dismissed && !faceMode && !refusing) || driveDevice !== ""
 
   onSubmittedChanged: if (submitted) hideCancel()
 
@@ -83,7 +96,7 @@ Item {
   // waiting on the reader (lid open, sensor enrolled); the moment PAM asks for
   // a password — including immediately when the lid is shut and the clamshell
   // gate skips pam_fprintd — we switch to the password field instead.
-  readonly property bool fingerprintMode: fingerprintConfigured && !laptopClosed && dialogVisible && !responseRequired && !submitted && !errorFlash
+  readonly property bool fingerprintMode: fingerprintConfigured && !laptopClosed && dialogVisible && !faceMode && !responseRequired && !submitted && !errorFlash
   readonly property int cardHeight: panel.height > 0 ? Math.min(fieldHeight + contentMargin * 2, panel.height - Style.gapsOut * 2) : fieldHeight + contentMargin * 2
   // Password mode is a wide field; fingerprint mode collapses to a square that
   // just frames the centered sensor icon.
@@ -113,8 +126,37 @@ Item {
     }
   }
 
-  function loadPamConfig(raw) {
-    fingerprintConfigured = PolkitModel.fingerprintConfiguredFromPamConfig(raw)
+  // Where polkit's stack lives, and where a bare include name is looked up.
+  readonly property string pamConfDir: "/etc/pam.d"
+
+  // A stack's text, read at once and afresh (a path read before is read
+  // again, never served from the last request), or null when it cannot be
+  // read. A FIFO or a directory is not a file to FileView: it reports the
+  // read as failed but still counts as loaded, with no text, so the failure
+  // is what tells it apart from an empty stack. With blockAllReads the
+  // failure lands inside reload().
+  function readPamStack(path) {
+    pamIncludeReader.path = path
+    pamIncludeReader.failed = false
+    pamIncludeReader.reload()
+    var text = pamIncludeReader.text()
+    return pamIncludeReader.loaded && !pamIncludeReader.failed ? text : null
+  }
+
+  // The stack as Linux-PAM runs it, read again on every request, so a change
+  // in polkit-1 or in any stack it includes counts from the next request on:
+  // one walk (PolkitModel.pamStackLines) reads polkit-1, then each stack it
+  // includes or substacks once, at most PolkitModel.PAM_READ_LIMIT of them
+  // and PolkitModel.PAM_INCLUDE_DEPTH deep, and both face and fingerprint
+  // are answered from it. A stack off the shell's allowlist, one that cannot
+  // be read, a loop, or a stack too deep or too wide counts as neither: the
+  // agent's own password card shows, and no cookie goes to the face daemon
+  // on a guess.
+  function refreshPamConfig() {
+    var top = root.pamConfDir + "/polkit-1"
+    var lines = PolkitModel.pamStackLines(root.readPamStack(top), root.readPamStack, root.pamConfDir, top)
+    fingerprintConfigured = PolkitModel.fingerprintInLines(lines)
+    faceConfigured = PolkitModel.faceConsentInLines(lines)
   }
 
   function refreshLidState() {
@@ -146,8 +188,19 @@ Item {
   }
 
   function syncFromFlow() {
-    var flow = polkitAgent.flow
+    var flow = polkitAgent ? polkitAgent.flow : null
     if (!flow) return
+
+    // pam_faceauth asks, through polkit's own helper, for the cookie of the
+    // request it serves, so the face card names this request and no other.
+    // Answered at once with the question's challenge and never shown, even
+    // when it carries no challenge; with face not configured the agent
+    // never said it answers, so no cookie is given.
+    if (flow.isResponseRequired && PolkitModel.isFaceauthCookiePrompt(flow.inputPrompt)) {
+      faceAsked = root.faceConfigured
+      flow.submit(PolkitModel.faceauthCookieAnswer(flow.inputPrompt, root.faceConfigured ? flow.cookie : ""))
+      return
+    }
 
     currentMessage = String(flow.message || "")
     currentPrompt = String(flow.inputPrompt || "")
@@ -159,6 +212,68 @@ Item {
     if (responseRequired) submitted = false
   }
 
+  property bool detailsWarned: false
+
+  // The face daemon's consent window names the request; polkit's helper
+  // carries nothing about it, so the agent, which heard the action and the
+  // message from polkitd, tells the daemon as the request starts. It must
+  // do so over its own connection, not through a child process: the daemon
+  // serves a context only to a request whose helper systemd says was
+  // connected by the very process that sent it, so a description planted
+  // by some other process of the user's never labels a request.
+  function tellFaceauth() {
+    var flow = polkitAgent ? polkitAgent.flow : null
+    if (!flow) { console.log("omarchy polkit: no flow to tell faceauth about"); return }
+    if (!faceConfigured) { console.log("omarchy polkit: face not configured, not telling faceauth"); return }
+    console.log("omarchy polkit: telling faceauth about " + flow.actionId)
+    // Said once per shell, not per request: a stock Quickshell without the
+    // details property works, just with the requester unverified on the card.
+    if (flow.details === undefined && !root.detailsWarned) {
+      root.detailsWarned = true
+      console.warn("omarchy polkit: this Quickshell does not expose polkit request details; the face card will show the requester unverified")
+    }
+    // polkitd attaches the pid of the process that asked it (from that
+    // process's D-Bus credentials) and of the process the authorization is
+    // for. A Quickshell that exposes the request's details passes them on;
+    // the daemon reads the requester from /proc itself and shows it as
+    // verified. Without them the card shows polkit's text, unverified.
+    var details = flow.details || {}
+    var context = {
+      user: String(Quickshell.env("USER") || ""),
+      context_action: String(flow.actionId || ""),
+      context_message: String(flow.message || ""),
+      context_cookie: String(flow.cookie || ""),
+      // pam_faceauth may ask for that cookie through polkit's helper
+      // (syncFromFlow answers it), which ties this context to the request.
+      // Named by the prompt's own text, so the daemon asks only a shell that
+      // answers exactly that prompt.
+      context_cookie_prompt: PolkitModel.FACEAUTH_COOKIE_PROMPT
+    }
+    var callerPid = parseInt(String(details["polkit.caller-pid"] || ""), 10)
+    var subjectPid = parseInt(String(details["polkit.subject-pid"] || ""), 10)
+    if (callerPid > 0) context.context_caller_pid = callerPid
+    if (subjectPid > 0) context.context_subject_pid = subjectPid
+    contextSocket.pending = JSON.stringify(context) + "\n"
+    contextSocket.connected = false
+    contextSocket.connected = true
+  }
+
+  Socket {
+    id: contextSocket
+    path: "/run/faceauth/sock"
+    property string pending: ""
+    onConnectionStateChanged: {
+      if (!connected || pending.length === 0) return
+      write(pending)
+      flush()
+      pending = ""
+    }
+    parser: SplitParser {
+      onRead: line => { console.log("omarchy polkit: faceauth answered " + line); contextSocket.connected = false }
+    }
+    onError: error => console.log("omarchy polkit: faceauth socket error " + error)
+  }
+
   function queueDrive(device, label) {
     if (device === driveDevice || driveQueue.some(function(d) { return d.device === device })) return
     driveQueue = driveQueue.concat([{ device: device, label: label }])
@@ -166,7 +281,7 @@ Item {
   }
 
   function nextDrive() {
-    if (driveDevice !== "" || (polkitAgent.isActive && !dismissed) || driveQueue.length === 0) return
+    if (driveDevice !== "" || (agentActive && !dismissed) || driveQueue.length === 0) return
     var next = driveQueue[0]
     driveQueue = driveQueue.slice(1)
     beginDrive(next.device, next.label)
@@ -203,7 +318,12 @@ Item {
     }
     // A new request starts fresh even if the previous flow is still tearing down.
     dismissed = false
+    refusing = false
+    faceAsked = false
     submitted = false
+    // A failure still flashing from the request before is not this one's.
+    errorTimer.stop()
+    errorFlash = false
     hideCancel()
     passwordInput.text = ""
     refreshLidState()
@@ -268,7 +388,7 @@ Item {
       keyCatcher.forceActiveFocus()
       return
     }
-    var flow = polkitAgent.flow
+    var flow = polkitAgent ? polkitAgent.flow : null
     if (!flow || !flow.isResponseRequired) return
     submitted = true
     errorFlash = false
@@ -278,13 +398,21 @@ Item {
   }
 
   function cancelRequest() {
-    var flow = polkitAgent.flow
+    var flow = polkitAgent ? polkitAgent.flow : null
     var hadDrive = driveDevice !== ""
     driveDevice = ""
-    if (!hadDrive && polkitAgent.isActive) dismissed = true
+    if (!hadDrive && agentActive) dismissed = true
     resetSnapshot()
     if (!hadDrive && flow) flow.cancelAuthenticationRequest()
     nextDrive()
+  }
+
+  // The deferred cancel of a face refusal ends the flow that was refused and
+  // nothing else: a new request, or a drive that took the card while the
+  // refused flow ended on its own, is not this refusal's to cancel.
+  function cancelRefusal(flow) {
+    if (!refusing || driveDevice !== "" || !polkitAgent || polkitAgent.flow !== flow) return
+    cancelRequest()
   }
 
   function triggerFailureFeedback() {
@@ -309,13 +437,13 @@ Item {
     NumberAnimation { target: root; property: "shakeOffset"; to: 8; duration: Style.duration(50); easing.type: Easing.InOutQuad }
     NumberAnimation { target: root; property: "shakeOffset"; to: 0; duration: Style.duration(55); easing.type: Easing.OutQuad }
   }
+  // Reads polkit-1 and the stacks it includes, at once, one at a time.
   FileView {
-    path: "/etc/pam.d/polkit-1"
-    watchChanges: true
+    id: pamIncludeReader
+    property bool failed: false
+    blockAllReads: true
     printErrors: false
-    onLoaded: root.loadPamConfig(text())
-    onLoadFailed: root.fingerprintConfigured = false
-    onFileChanged: reload()
+    onLoadFailed: failed = true
   }
 
   Process {
@@ -325,7 +453,9 @@ Item {
     onExited: {
       if (forSerial === root.requestSerial) {
         requesterTimeout.stop()
-        if (root.dialogVisible) root.currentAgent = PolkitModel.parseRequester(requesterOut.text)
+        // Kept while the request stands, even with the card hidden for the
+        // face window, so a fall back to the password still names the agent.
+        if (root.agentActive && !root.dismissed) root.currentAgent = PolkitModel.parseRequester(requesterOut.text)
         root.requesterPending = false
       } else if (root.requesterPending) {
         Qt.callLater(root.lookUpRequester)
@@ -364,33 +494,71 @@ Item {
     onExited: function(exitCode) { root.driveChecked(device, exitCode, String(driveUnlockError.text || "")) }
   }
 
-  PolkitAgent {
-    id: polkitAgent
-    path: "/org/omarchy/PolkitAgent"
+  // The agent lives in a Loader so it can be made again: Quickshell asks
+  // polkit for the agent slot once, when the object is created, and never
+  // again. A shell relaunched by its crash handler asks while the crashed
+  // instance is still being dumped and still holds the slot, loses, and
+  // from then on every pkexec fails for want of an agent. So while the
+  // agent is not registered, make a fresh one every few seconds.
+  readonly property var polkitAgent: agentLoader.item
+  readonly property bool agentActive: !!polkitAgent && polkitAgent.isActive
+  readonly property bool agentRegistered: !!polkitAgent && polkitAgent.isRegistered
 
-    onAuthenticationRequestStarted: root.beginFlow()
-    onIsActiveChanged: {
-      if (isActive) root.syncFromFlow()
-      else {
-        root.dismissed = false
-        if (root.driveDevice === "") {
-          root.resetSnapshot()
-          root.nextDrive()
+  Loader {
+    id: agentLoader
+    active: true
+    sourceComponent: PolkitAgent {
+      path: "/org/omarchy/PolkitAgent"
+
+      onAuthenticationRequestStarted: {
+        root.refreshPamConfig()
+        root.beginFlow()
+        root.tellFaceauth()
+      }
+      onIsActiveChanged: {
+        if (isActive) root.syncFromFlow()
+        else {
+          root.dismissed = false
+          root.refusing = false
+          if (root.driveDevice === "") {
+            root.resetSnapshot()
+            root.nextDrive()
+          }
         }
       }
-    }
-    onIsRegisteredChanged: {
-      if (isRegistered) console.log("omarchy polkit agent registered")
-      else console.warn("omarchy polkit agent is not registered; another agent may be running")
+      onIsRegisteredChanged: {
+        if (isRegistered) console.log("omarchy polkit agent registered")
+        else console.warn("omarchy polkit agent is not registered; another agent may be running, retrying")
+      }
     }
   }
 
+  // The old agent is only deleted once control returns to the event loop, and
+  // while it lives it holds Quickshell's one agent slot, so an agent made in
+  // the same handler never registers. The new one is made on the next turn,
+  // after the old one is gone.
+  Timer {
+    id: registerRetry
+    interval: 3000
+    repeat: true
+    running: !root.agentRegistered && !root.agentActive
+    onTriggered: {
+      if (root.agentRegistered) return
+      agentLoader.active = false
+      Qt.callLater(root.reloadAgent)
+    }
+  }
+
+  function reloadAgent() {
+    agentLoader.active = true
+  }
+
   Connections {
-    target: polkitAgent.flow
+    target: polkitAgent ? polkitAgent.flow : null
 
     function onIsResponseRequiredChanged() {
       root.syncFromFlow()
-      if (!polkitAgent.flow || !polkitAgent.flow.isResponseRequired) passwordInput.text = ""
+      if (!polkitAgent || !polkitAgent.flow || !polkitAgent.flow.isResponseRequired) passwordInput.text = ""
       Qt.callLater(root.refocus)
     }
 
@@ -400,6 +568,21 @@ Item {
     function onFailedChanged() { root.syncFromFlow() }
 
     function onAuthenticationFailed() {
+      // In face mode a failure with no password submitted from here can only
+      // be the face window's refusal (a head shake, a dismissal): the answer
+      // is no. Polkit would start the helper again and ask forever, so the
+      // agent cancels the request instead, exactly as Escape does. Deferred:
+      // the flow restarts its session right after this signal, and the cancel
+      // has to land on that session for the request to end.
+      if (root.faceConfigured && !root.submitted) {
+        console.log("omarchy polkit: face consent refused, cancelling the request")
+        root.refusing = true
+        var refused = root.polkitAgent.flow
+        Qt.callLater(function() { root.cancelRefusal(refused) })
+        return
+      }
+      // PAM starts the stack over, the reader first.
+      root.faceAsked = false
       root.syncFromFlow()
       root.triggerFailureFeedback()
     }

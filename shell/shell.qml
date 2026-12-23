@@ -448,8 +448,9 @@ ShellRoot {
   }
 
   function pluginServiceFor(pluginId, requestedId) {
-    if (!shell.pluginOwnsTarget(pluginId, requestedId)) return null
-    return shell.serviceFor(shell.pluginRegistry.resolveEnabledId(requestedId))
+    var id = String(requestedId || "")
+    if (!shell.pluginOwnsTarget(pluginId, id)) return null
+    return shell.serviceFor(shell.pluginRegistry.resolveEnabledId(id))
   }
 
   function barEntryConfigured(pluginId) {
@@ -461,7 +462,8 @@ ShellRoot {
     if (!shell.pluginHasBarCapabilities(manifest)) return false
     var id = shell.pluginRegistry.resolveEnabledId(String(requestedId || ""))
     var target = shell.pluginRegistry.installedPlugins[id]
-    if (!target || shell.isAuthenticationService(target, id)) return false
+    // The face windows by their ids, whatever their manifests say.
+    if (!target || shell.isAuthWindow(id) || shell.isAuthenticationService(target, id)) return false
     if (shell.barEntryConfigured(id)) return true
     var uiKinds = ["bar-widget", "panel", "overlay", "menu"]
     for (var i = 0; i < uiKinds.length; i++)
@@ -692,6 +694,7 @@ ShellRoot {
         return allowOwnService ? shell.pluginServiceFor(key, requestedId) : null
       },
       _firstPartyServiceLookup: function(requestedId) {
+        requestedId = String(requestedId || "")
         if (allowOwnService && shell.pluginOwnsTarget(key, requestedId))
           return shell.pluginServiceFor(key, requestedId)
         return hasCurrentBarCapabilities() ? (firstPartyServices[requestedId] || null) : null
@@ -701,27 +704,36 @@ ShellRoot {
           ? shell.pluginShellForBarEntry(cacheKey + ":" + ownerId, moduleName) : null
       },
       _summon: function(requestedId, payloadJson) {
+        requestedId = String(requestedId || "")
+        if (shell.facadeNamesAuthWindow(requestedId)) return false
         if (!shell.pluginOwnsTarget(key, requestedId)
             && !shell.barPluginMayControl(currentManifest(), requestedId)
             && !shell.pluginCloneMaySummon(currentManifest(), requestedId)) return false
         return shell.summon(shell.pluginRegistry.resolveEnabledId(requestedId), payloadJson)
       },
       _hide: function(requestedId) {
+        requestedId = String(requestedId || "")
+        if (shell.facadeNamesAuthWindow(requestedId)) return false
         if (!shell.pluginOwnsTarget(key, requestedId)
             && !shell.barPluginMayControl(currentManifest(), requestedId)) return false
         return shell.hide(shell.pluginRegistry.resolveEnabledId(requestedId))
       },
       _toggle: function(requestedId, payloadJson) {
+        requestedId = String(requestedId || "")
+        if (shell.facadeNamesAuthWindow(requestedId)) return false
         if (!shell.pluginOwnsTarget(key, requestedId)
             && !shell.barPluginMayControl(currentManifest(), requestedId)) return false
         return shell.toggle(shell.pluginRegistry.resolveEnabledId(requestedId), payloadJson)
       },
       _isOpen: function(requestedId) {
+        requestedId = String(requestedId || "")
+        if (shell.facadeNamesAuthWindow(requestedId)) return false
         if (!shell.pluginOwnsTarget(key, requestedId)
             && !shell.barPluginMayControl(currentManifest(), requestedId)) return false
         return shell.isPluginOpen(shell.pluginRegistry.resolveEnabledId(requestedId))
       },
       _updateSettings: function(requestedId, settings) {
+        requestedId = String(requestedId || "")
         if (shell.pluginOwnsTarget(key, requestedId)) return shell.updateEntryInline(key, settings)
         if (hasCurrentBarCapabilities() && shell.barEntryConfigured(requestedId))
           return shell.updateEntryInline(requestedId, settings)
@@ -763,10 +775,26 @@ ShellRoot {
     return shell.scopedPluginShellForId(pluginId)
   }
 
+  // Whether a plugin facade's call names a face window, by the id asked for
+  // or the one it resolves to. No facade (scoped, hosted or a bar entry's)
+  // summons, hides, toggles or reads one: the face windows answer the
+  // shell's own IPC (the daemon's `omarchy-shell -s shell summon`) and
+  // nothing a plugin is handed. Each callback makes the id a string once,
+  // first, so an object whose text changes between reads cannot pass this
+  // check as one id and be summoned as another.
+  function facadeNamesAuthWindow(requestedId) {
+    var id = String(requestedId || "")
+    return shell.isAuthWindow(id)
+      || shell.isAuthWindow(shell.pluginRegistry ? shell.pluginRegistry.resolveEnabledId(id) : "")
+  }
+
   function pluginShellForBarEntry(ownerId, moduleName) {
     var owner = String(ownerId || "")
     var target = String(moduleName || "")
     if (!owner || !target) return null
+    // A face window is never a bar entry a plugin speaks for, whatever the
+    // bar layout says.
+    if (shell.facadeNamesAuthWindow(target)) return null
     if (!shell.barEntryConfigured(target)) return null
     var cacheKey = owner + "::" + target
     if (_pluginBarEntryShellApis[cacheKey]) return _pluginBarEntryShellApis[cacheKey]
@@ -785,19 +813,27 @@ ShellRoot {
       pluginId: target,
       barConfig: shell.publicBarConfig(),
       _summon: function(requestedId, payloadJson) {
+        requestedId = String(requestedId || "")
+        if (shell.facadeNamesAuthWindow(requestedId) || shell.facadeNamesAuthWindow(target)) return false
         if (!owns(requestedId)
             && !shell.pluginCloneMaySummon(currentManifest(), requestedId)) return false
         return shell.summon(shell.pluginRegistry.resolveEnabledId(requestedId), payloadJson)
       },
       _hide: function(requestedId) {
+        requestedId = String(requestedId || "")
+        if (shell.facadeNamesAuthWindow(requestedId) || shell.facadeNamesAuthWindow(target)) return false
         return owns(requestedId)
           ? shell.hide(shell.pluginRegistry.resolveEnabledId(target)) : false
       },
       _toggle: function(requestedId, payloadJson) {
+        requestedId = String(requestedId || "")
+        if (shell.facadeNamesAuthWindow(requestedId) || shell.facadeNamesAuthWindow(target)) return false
         return owns(requestedId)
           ? shell.toggle(shell.pluginRegistry.resolveEnabledId(target), payloadJson) : false
       },
       _isOpen: function(requestedId) {
+        requestedId = String(requestedId || "")
+        if (shell.facadeNamesAuthWindow(requestedId) || shell.facadeNamesAuthWindow(target)) return false
         return owns(requestedId)
           ? shell.isPluginOpen(shell.pluginRegistry.resolveEnabledId(target)) : false
       },
@@ -982,6 +1018,9 @@ ShellRoot {
 
   function ensureService(pluginId) {
     var key = String(pluginId)
+    // The face windows are built only by ensureAuthWindow, from their own
+    // files, whatever their manifests say.
+    if (shell.isAuthWindow(key)) return null
     if (_services[key]) return _services[key]
     var manifest = pluginRegistry && pluginRegistry.installedPlugins
       ? pluginRegistry.installedPlugins[key] : null
@@ -1094,9 +1133,22 @@ ShellRoot {
     for (var id in plugins) {
       var m = plugins[id]
       if (!m) continue
+      // The face windows are built from their own files whatever their
+      // manifests say (ensureAuthWindow); one turned off drops what was held
+      // for it, and the reconciliation below takes it down.
+      if (shell.isAuthWindow(id)) {
+        if (!shell.authWindowEnabled(id)) AuthServiceStore.cancel(id)
+        else if (!shell.startupDeferring) shell.ensureAuthWindow(id)
+        continue
+      }
       if (!Array.isArray(m.kinds) || m.kinds.indexOf("service") === -1) continue
       if (!m.entryPoints || !m.entryPoints.service) continue
-      if (!pluginRegistry.isEnabled(id)) continue
+      // A service turned off before it was built drops what was held for
+      // it (AuthServiceStore), so turning it on again shows nothing stale.
+      if (!pluginRegistry.isEnabled(id)) {
+        AuthServiceStore.cancel(id)
+        continue
+      }
       if (shell.startupDeferring && !shell.isStartupCriticalService(id, m)) continue
       var authenticationService = shell.isAuthenticationService(m, id)
       if (_services[id]) {
@@ -1168,7 +1220,9 @@ ShellRoot {
         && authenticationManifest.kinds.indexOf("service") !== -1
         && authenticationManifest.entryPoints
         && authenticationManifest.entryPoints.service
-      if (stillAuthenticationService && pluginRegistry.isEnabled(authenticationId)
+      if (shell.isAuthWindow(authenticationId)) {
+        if (shell.authWindowEnabled(authenticationId)) continue
+      } else if (stillAuthenticationService && pluginRegistry.isEnabled(authenticationId)
           && shell.isAuthenticationService(authenticationManifest, authenticationId)) continue
       AuthServiceStore.destroy(authenticationId)
       if (authenticationId === shell._sessionLockPublisherId) {
@@ -1202,6 +1256,8 @@ ShellRoot {
     var authenticationIds = AuthServiceStore.ids()
     for (var ai = 0; ai < authenticationIds.length; ai++) {
       var authenticationId = authenticationIds[ai]
+      // The face windows outlive a reload whatever their manifests say.
+      if (shell.isAuthWindow(authenticationId)) continue
       if (!serviceKeepLoaded(authenticationId))
         AuthServiceStore.destroy(authenticationId)
     }
@@ -1319,11 +1375,72 @@ ShellRoot {
     return true
   }
 
+  // The face consent card and the enrollment walk-through are authentication
+  // services that own their windows, as the polkit agent does: built outside
+  // the host's object tree and kept in AuthServiceStore, which no plugin can
+  // reach, since the card holds the request's answer token. The daemon still
+  // opens and closes them with `shell summon` and `shell hide`; those hand
+  // the payload straight to the service, keep nothing of it on the shell,
+  // and answer only whether it was taken. No other authentication service
+  // (the lock, the polkit agent) is summoned.
+  //
+  // The routing is decided by the id asked for, against this fixed set of
+  // first-party ids, and each window is built from its first-party file
+  // beside this one: never from a manifest, a clone, or a capability stamp,
+  // which a plugin can rewrite in the registry it can reach.
+  function authWindowUrl(pluginId) {
+    var key = String(pluginId || "")
+    if (key === "omarchy.faceauth") return String(Qt.resolvedUrl("plugins/faceauth/Consent.qml"))
+    if (key === "omarchy.faceauth.enrol") return String(Qt.resolvedUrl("plugins/faceauth-enrol/Enrol.qml"))
+    return ""
+  }
+
+  function isAuthWindow(pluginId) {
+    return shell.authWindowUrl(pluginId) !== ""
+  }
+
+  // Whether the face window ID is on: only the user's disabledPlugins turns
+  // it off, never its manifest, which a plugin can rewrite.
+  function authWindowEnabled(id) {
+    return shell.isAuthWindow(id) && !!shell.pluginRegistry
+      && !shell.pluginRegistry.isDisabled(shell.shellConfig, id)
+  }
+
+  // Build the face window ID into AuthServiceStore, with no parent, unless it
+  // is there already. Returns whether it is there.
+  function ensureAuthWindow(id) {
+    if (AuthServiceStore.has(id)) return true
+    var url = shell.authWindowUrl(id)
+    if (!url) return false
+    // A local file loads at once; one not ready now (still loading, or
+    // broken) is not waited for, so no summon is ever held for it.
+    var comp = Qt.createComponent(url, Component.PreferSynchronous)
+    if (comp.status !== Component.Ready) {
+      console.warn("face window load failed for " + id + ": " + comp.errorString())
+      comp.destroy()
+      return false
+    }
+    var inst = comp.createObject(null)
+    comp.destroy()
+    if (!inst) return false
+    if ("omarchyPath" in inst) inst.omarchyPath = shell.omarchyPath
+    AuthServiceStore.put(id, inst)
+    return true
+  }
+
   function summon(pluginId, payloadJson) {
+    // A face window, by the id asked for, before anything else: built now if
+    // it is not yet (startup, a reload), and never routed to a clone. One
+    // that cannot be built takes nothing, so nothing waits on the shell.
+    var id = String(pluginId || "")
+    if (shell.isAuthWindow(id)) {
+      if (!shell.authWindowEnabled(id) || !shell.ensureAuthWindow(id)) return false
+      return AuthServiceStore.call(id, "open", String(payloadJson || ""), true)
+    }
     if (shell.startupDeferring || deferredStartupTimer.running) {
       if (!shell.pluginReloading) shell.syncPanelEntries()
     }
-    var id = shell.pluginRegistry.resolveEnabledId(pluginId)
+    id = shell.pluginRegistry.resolveEnabledId(id)
     if (!id) return false
     var plugins = shell.pluginRegistry.installedPlugins
     if (!plugins[id]) {
@@ -1363,7 +1480,17 @@ ShellRoot {
   }
 
   function hide(pluginId) {
-    var id = shell.pluginRegistry.resolveEnabledId(pluginId)
+    // A face window, by the id asked for: a summon still held for it is
+    // dropped, so it never shows a request already over, and a built one is
+    // closed. Nothing of its payloads is left on the shell either.
+    var id = String(pluginId || "")
+    if (shell.isAuthWindow(id)) {
+      AuthServiceStore.cancel(id)
+      AuthServiceStore.call(id, "close", null, false)
+      shell.forgetPanelPayloads(id)
+      return true
+    }
+    id = shell.pluginRegistry.resolveEnabledId(id)
     if (!id) return false
     if (shell.isBarWidgetPanelPlugin(id)) {
       var hidden = shell.bar && typeof shell.bar.hideBarWidget === "function"
@@ -1377,6 +1504,20 @@ ShellRoot {
     for (var k in openPanelIds) if (k !== id) next[k] = openPanelIds[k]
     openPanelIds = next
     return true
+  }
+
+  // Drop ID from openPanelIds and pendingPayloads.
+  function forgetPanelPayloads(id) {
+    if (pendingPayloads[id] !== undefined) {
+      var pending = ({})
+      for (var p in pendingPayloads) if (p !== id) pending[p] = pendingPayloads[p].slice()
+      pendingPayloads = pending
+    }
+    if (openPanelIds[id] !== undefined) {
+      var open = ({})
+      for (var k in openPanelIds) if (k !== id) open[k] = openPanelIds[k]
+      openPanelIds = open
+    }
   }
 
   function isPluginOpen(pluginId) {
@@ -1393,8 +1534,21 @@ ShellRoot {
   }
 
   function toggle(pluginId, payloadJson) {
-    var id = shell.pluginRegistry.resolveEnabledId(pluginId)
+    // A face window opens on the daemon's summon and closes on its hide;
+    // nothing toggles one (a shortcut, a panel key, a plugin). The id is
+    // made a string once, first, as a plugin facade's callbacks do: a
+    // replacement bar names the panel a shortcut toggles.
+    var id = String(pluginId || "")
+    if (shell.facadeNamesAuthWindow(id)) return false
+    id = shell.pluginRegistry.resolveEnabledId(id)
     return isPluginOpen(id) ? hide(id) : summon(id, payloadJson)
+  }
+
+  // The id of the panel the bar has at INDEX in SECTION, or "". The bar may
+  // be a plugin, so what it answers is made a string once, here.
+  function panelIdAt(section, index) {
+    return shell.bar && typeof shell.bar.panelWidgetIdAt === "function"
+      ? String(shell.bar.panelWidgetIdAt(section, index) || "") : ""
   }
 
   // Map of pluginId -> Loader, populated by the Instantiator delegate below.
@@ -1522,6 +1676,12 @@ ShellRoot {
         if (m.kinds.indexOf(panelKinds[i]) !== -1) { matched = true; break }
       if (!matched) continue
       if (!shell.pluginRegistry.isEnabled(id)) continue
+      // Authentication UI is never a panel: whatever kinds its manifest
+      // declares, it is built only as a service (ensureService, or
+      // ensureAuthWindow for the face windows, whatever their manifests
+      // say), so it is never in panelLoaders, where a plugin could reach it.
+      if (shell.isAuthenticationService(m, id)) continue
+      if (shell.isAuthWindow(id)) continue
       var kind = m.kinds.indexOf("panel") !== -1 ? "panel"
         : (m.kinds.indexOf("overlay") !== -1 ? "overlay" : "menu")
       out.push({ id: id, manifest: m, kind: kind, keepLoaded: m.keepLoaded === true })
@@ -1883,9 +2043,7 @@ ShellRoot {
       var colon = entry.target.indexOf(":")
       var section = colon >= 0 ? entry.target.slice(0, colon) : "right"
       var index = colon >= 0 ? entry.target.slice(colon + 1) : entry.target
-      var id = shell.bar && typeof shell.bar.panelWidgetIdAt === "function"
-        ? shell.bar.panelWidgetIdAt(section, index)
-        : ""
+      var id = shell.panelIdAt(section, index)
       if (id) shell.toggle(id, "{}")
     } else if (entry.kind === "brightness") {
       if (!shell.brightnessKeys.handle(entry.target))
@@ -1935,6 +2093,25 @@ ShellRoot {
   readonly property string ipcSocketPath: Quickshell.env("XDG_RUNTIME_DIR") + "/omarchy-shell-"
     + Qt.md5(shell.omarchyPath + "/shell\n" + Quickshell.env("WAYLAND_DISPLAY")).slice(0, 16) + ".sock"
 
+  // A plugin can register a handler for "shell" before the built-in one.
+  // Keep face window calls and their payloads out of that registry.
+  function dispatchAuthWindowIpc(target, method, args) {
+    if (target !== "shell" || args.length < 1) return null
+    if (method === "summon" && args.length === 2 && shell.isAuthWindow(String(args[0] || ""))) {
+      var ok = shell.summon(args[0], args[1])
+      return { ran: true, output: ok ? "ok" : "unknown" }
+    }
+    if (method === "hide" && args.length === 1 && shell.isAuthWindow(String(args[0] || ""))) {
+      shell.hide(args[0])
+      return { ran: true, output: "" }
+    }
+    if (method === "toggle" && args.length === 2 && shell.facadeNamesAuthWindow(args[0])) {
+      shell.toggle(args[0], args[1])
+      return { ran: true, output: "" }
+    }
+    return null
+  }
+
   SocketServer {
     active: shell.omarchyPath !== ""
     path: shell.ipcSocketPath
@@ -1946,7 +2123,12 @@ ShellRoot {
         splitMarker: "\u001e"
         onRead: function(data) {
           var fields = String(data).split("\u001f")
-          var result = fields.length >= 2 ? IpcRegistry.call(fields[0], fields[1], fields.slice(2)) : { ran: false }
+          var result = { ran: false }
+          if (fields.length >= 2) {
+            var args = fields.slice(2)
+            result = shell.dispatchAuthWindowIpc(fields[0], fields[1], args)
+              || IpcRegistry.call(fields[0], fields[1], args)
+          }
           connection.write(result.ran ? "OK\u001f" + result.output + "\u001e" : "SKIP\u001e")
           connection.flush()
           connection.connected = false
@@ -2238,9 +2420,7 @@ ShellRoot {
     // it after the bar is rearranged. Returns the id it acted on, or "unknown"
     // when the section holds no panel at that position.
     function togglePanelAt(section: string, index: string): string {
-      var id = shell.bar && typeof shell.bar.panelWidgetIdAt === "function"
-        ? shell.bar.panelWidgetIdAt(section, index)
-        : ""
+      var id = shell.panelIdAt(section, index)
       if (!id) return "unknown"
       shell.toggle(id, "{}")
       return id

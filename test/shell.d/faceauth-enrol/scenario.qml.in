@@ -1,0 +1,147 @@
+
+  // ---- the scenario (test/shell.d/faceauth-enrol-test.sh) ----
+  property string scenarioMode: "@MODE@"
+  property bool serverSendsDone: false
+  property bool serverCloses: false
+  property var steps: []
+  property int stepAt: 0
+
+  function report(name, ok, detail) {
+    console.log("ENROLTEST " + (ok ? "ok " : "FAIL ") + name + (detail ? " :: " + detail : ""))
+  }
+
+  SocketServer {
+    active: root.scenarioMode === "daemon"
+    path: "@SOCK@"
+    handler: Socket {
+      id: peer
+      property bool sendsDone: root.serverSendsDone
+      property bool closes: root.serverCloses
+      Component.onCompleted: { sendsDone = root.serverSendsDone; closes = root.serverCloses; later.start() }
+      property Timer later: Timer {
+        interval: 200
+        onTriggered: {
+          if (peer.sendsDone) { peer.write(JSON.stringify({ step: "done", message: "synthetic done" }) + "\n"); peer.flush() }
+          if (peer.closes) peer.connected = false
+        }
+      }
+    }
+  }
+
+  Timer {
+    id: stepper
+    interval: 100
+    repeat: true
+    running: true
+    property int waited: 0
+    onTriggered: {
+      if (root.stepAt >= root.steps.length) { console.log("ENROLTEST DONE"); running = false; Qt.quit(); return }
+      var s = root.steps[root.stepAt]
+      if (waited < (s.wait || 0)) { waited += interval; return }
+      waited = 0
+      root.stepAt++
+      s.run()
+    }
+  }
+
+  Component.onCompleted: {
+    if (scenarioMode === "nodaemon") {
+      steps = [
+        { wait: 300, run: function() {
+          root.open(JSON.stringify({ user: "refuses" }))
+          root.pressCancel()
+          report("cancel-before-stream-closes-at-once", !root.opened, "opened=" + root.opened)
+        } },
+        { wait: 300, run: function() {
+          root.open(JSON.stringify({ user: "refuses" }))
+          root.pressEscape()
+          report("escape-before-stream-closes-at-once", !root.opened, "opened=" + root.opened)
+        } },
+        { wait: 300, run: function() { root.open(JSON.stringify({ user: "refuses" })) } },
+        { wait: 2000, run: function() {
+          report("no-daemon-connection-closes-window", !root.opened, "opened=" + root.opened + " streamed=" + root.streamed)
+        } }
+      ]
+    } else {
+      steps = [
+        // The daemon takes the cancel: the window waits for it to end the
+        // stream, as before.
+        { wait: 300, run: function() { root.open(JSON.stringify({ user: "accepts" })) } },
+        { wait: 600, run: function() {
+          report("stream-up", root.opened && root.streamed, "opened=" + root.opened + " streamed=" + root.streamed)
+          root.pressCancel()
+        } },
+        { wait: 1500, run: function() {
+          report("accepted-cancel-leaves-it-to-the-daemon", root.opened, "opened=" + root.opened)
+          root.close()
+        } },
+        // The cancel fails (the daemon is gone): the window closes itself.
+        { wait: 300, run: function() { root.open(JSON.stringify({ user: "refuses" })) } },
+        { wait: 600, run: function() { root.pressEscape() } },
+        { wait: 1500, run: function() {
+          report("failed-cancel-closes-window", !root.opened, "opened=" + root.opened)
+        } },
+        // A done tick closes the window after its message.
+        { wait: 300, run: function() { root.serverSendsDone = true; root.open(JSON.stringify({ user: "accepts" })) } },
+        { wait: 600, run: function() {
+          root.serverSendsDone = false
+          report("done-tick-starts-timer", root.opened && doneTimer.running, "opened=" + root.opened + " timer=" + doneTimer.running)
+        } },
+        { wait: 2700, run: function() {
+          report("done-tick-closes-after-message", !root.opened, "opened=" + root.opened)
+        } },
+        // A done tick, then a hide and a new enrollment within the timer:
+        // the old timer must not close the new one.
+        { wait: 300, run: function() { root.serverSendsDone = true; root.open(JSON.stringify({ user: "accepts" })) } },
+        { wait: 600, run: function() {
+          root.serverSendsDone = false
+          root.close()
+          root.open(JSON.stringify({ user: "accepts" }))
+        } },
+        { wait: 3200, run: function() {
+          report("reopen-survives-old-done-timer", root.opened && root.streamed, "opened=" + root.opened + " streamed=" + root.streamed)
+          root.close()
+        } },
+        // The daemon closing the stream closes the window, as before.
+        { wait: 300, run: function() { root.serverCloses = true; root.open(JSON.stringify({ user: "accepts" })) } },
+        { wait: 1200, run: function() {
+          root.serverCloses = false
+          report("daemon-closing-stream-closes-window", !root.opened, "opened=" + root.opened)
+        } },
+        // A malformed payload while a cancel waits behind a running word
+        // (round 16, 15-SN-1): it is refused, the session stays, and the
+        // cancel goes; the slow CLI refuses it, which closes the window.
+        { wait: 300, run: function() { root.open(JSON.stringify({ user: "slow" })) } },
+        { wait: 600, run: function() {
+          root.control("continue")
+          root.pressCancel()
+          var session = root.session
+          var threw = false
+          try { root.open('{"user":{"toString":1}}') } catch (e) { threw = true }
+          report("malformed-payload-keeps-session", threw && root.session === session && root.user === "slow" && root.opened && root.streamed && root.controlQueue.length === 1,
+            "threw=" + threw + " session=" + root.session + "/" + session + " queued=" + root.controlQueue.length)
+        } },
+        { wait: 3200, run: function() {
+          report("waiting-cancel-goes-after-malformed-payload", !root.opened, "opened=" + root.opened)
+        } },
+        // A cancel still running when the window is hidden and opened again
+        // (round 10, 8-X-17): its late failure must not close the new
+        // session, and a cancel sent in the new one waits for it, then goes.
+        { wait: 300, run: function() { root.open(JSON.stringify({ user: "slow" })) } },
+        { wait: 600, run: function() {
+          report("old-session-stream-up", root.opened && root.streamed, "opened=" + root.opened + " streamed=" + root.streamed)
+          root.pressEscape()
+          root.close()
+          root.open(JSON.stringify({ user: "accepts" }))
+        } },
+        { wait: 600, run: function() {
+          report("new-session-stream-up", root.opened && root.streamed, "opened=" + root.opened + " streamed=" + root.streamed)
+          root.pressEscape()
+        } },
+        { wait: 1800, run: function() {
+          report("late-cancel-exit-keeps-new-session", root.opened && root.streamed, "opened=" + root.opened + " streamed=" + root.streamed)
+          root.close()
+        } }
+      ]
+    }
+  }

@@ -1,0 +1,11 @@
+Synthetic copies of stock Arch PAM stacks, read on the machine that wrote
+the round-10 allowlist (pam_stack_check in install/helpers/pam-stack.sh,
+pamLineProblem in shell/plugins/polkit/PolkitModel.js), which both must
+accept as they stand:
+
+  system-auth  pambase 20260616-1's /etc/pam.d/system-auth, unchanged
+  polkit-1     polkit 128-1's vendor stack, /usr/lib/pam.d/polkit-1
+  sudo         sudo 1.9.17.p2-7's /etc/pam.d/sudo (tabs as shipped)
+  system-local-login, system-login
+               pambase 20260616-1's, unchanged: the lock screen's stacks
+               include system-local-login, which includes system-login

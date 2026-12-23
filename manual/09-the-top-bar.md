@@ -45,6 +45,7 @@ Nearly every widget does something on left, right, and middle click, and several
 | Agents | Agents panel | Launch your agent | Middle: refresh usage |
 | Tray | Hover to reveal the drawer | Right on the chevron to manage | — |
 | Omarchy update | Run the update | — | — |
+| Walk-away lock | Switch between default and secure | Choose a mode | — |
 
 Not everything in that table is on your top bar out of the box. The media widget (what's playing now, with a scrolling track and artist) and the microphone widget are both built in but off by default. Add them if you want them, as described under [rearranging the bar](#rearranging-the-bar).
 
@@ -89,6 +90,8 @@ It also browses your machines. With one selected, `s` sends files to it over Tai
 The **Dropbox** panel handles login, shows how much storage you've used, and lists recently synced files.
 
 Removing either service takes its widget back off the top bar.
+
+The **walk-away lock** widget joins the top bar when you set up [face authentication](38-hardware-authentication.md) and shows while the walk-away lock is on: a left click switches between the default and secure modes, a right click lists them, and `Super + Ctrl + Shift + L` does the same from the keyboard. Removing face authentication takes it off again.
 
 ## Sound and Bluetooth
 
